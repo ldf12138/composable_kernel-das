@@ -73,14 +73,17 @@ using fmha_bwd_shape_{F_idx} = ck_tile::TileFmhaBwdShape<fmha_block_tile_{F_idx}
                                                          fmha_block_warps2_{F_idx},
                                                          fmha_warp_tile2_{F_idx}>; // HCU移植: 旧 TileFmhaBwdShape 仅 11 个模板参，去掉上游新增的末位 maxq
 
+template <bool PadSeqLen>
 using fmha_bwd_trait_{F_idx} = ck_tile::TileFmhaBwdTraits<{F_dpad},
                                                        {F_dvpad},
                                                        {F_bias},
                                                        {F_dbias},
-                                                       {F_occupancy}>;
+                                                       {F_occupancy},
+                                                       PadSeqLen>;
 using fmha_mask_{F_idx}      = {F_mask};
 using fmha_dropout_{F_idx}   = {F_dropout};
 
+template <bool PadSeqLen>
 using fmha_bwd_pipeline_problem_{F_idx} = ck_tile::BlockFmhaBwdPipelineProblem<
     typename FmhaBwdTypeConfig<fmha_dtype_{F_idx}>::QDataType,
     typename FmhaBwdTypeConfig<fmha_dtype_{F_idx}>::KDataType,
@@ -102,9 +105,10 @@ using fmha_bwd_pipeline_problem_{F_idx} = ck_tile::BlockFmhaBwdPipelineProblem<
     {F_deterministic},
     fmha_mask_{F_idx},
     fmha_dropout_{F_idx},
-    fmha_bwd_trait_{F_idx}>; // HCU移植: 旧 BlockFmhaBwdPipelineProblem 无 kUseTrLoad 模板参，去掉 trload 实参
+    fmha_bwd_trait_{F_idx}<PadSeqLen>>; // HCU移植: 旧 BlockFmhaBwdPipelineProblem 无 kUseTrLoad 模板参，去掉 trload 实参
 
-using fmha_bwd_pipeline_{F_idx} = ck_tile::BlockFmhaBwdDQDKDVPipeline<fmha_bwd_pipeline_problem_{F_idx}>;
+template <bool PadSeqLen>
+using fmha_bwd_pipeline_{F_idx} = ck_tile::BlockFmhaBwdDQDKDVPipeline<fmha_bwd_pipeline_problem_{F_idx}<PadSeqLen>>;
 
 using fmha_bwd_dk_epilogue_{F_idx} = ck_tile::Default2DEpilogue<
     ck_tile::Default2DEpilogueProblem<typename FmhaBwdTypeConfig<{F_dtype}>::AccDataType,
@@ -126,8 +130,9 @@ using fmha_bwd_dq_epilogue_{F_idx} = ck_tile::Default2DEpilogue<
 
 // HCU移植: 旧 FmhaBwdDQDKDVKernel 仅 3 个模板参（pipeline + dK/dV epilogue）；
 //          dQ 经 dq_acc + convert_dq 输出，不需要独立 dq epilogue，故去掉第 4 个实参。
+template <bool PadSeqLen>
 using fmha_bwd_dq_dk_dv_kernel_{F_idx} =
-    ck_tile::FmhaBwdDQDKDVKernel<fmha_bwd_pipeline_{F_idx},
+    ck_tile::FmhaBwdDQDKDVKernel<fmha_bwd_pipeline_{F_idx}<PadSeqLen>,
                                  fmha_bwd_dk_epilogue_{F_idx},
                                  fmha_bwd_dv_epilogue_{F_idx}>;
 
@@ -145,31 +150,40 @@ using dq_dk_dv_trait_{F_idx} = fmha_bwd_dq_dk_dv_traits_<{F_hdim},
                                                          {F_maxq},
                                                          {F_bn0}>;
 
-template <>
-float fmha_bwd_dq_dk_dv_<dq_dk_dv_trait_{F_idx}, {F_arch.tag}>(const ck_tile::stream_config& s, fmha_bwd_args a)
+template <typename Launch>
+static decltype(auto) dispatch_fmha_bwd_kernel_{F_idx}([[maybe_unused]] const fmha_bwd_args& a,
+                                                       Launch launch)
 {{
-    using k_ = fmha_bwd_dq_dk_dv_kernel_{F_idx};
-    if(s.log_level_ > 0)
-        std::cout << ", " << k_::GetName() << std::flush;
+{F_unpadded_dispatch}    return launch(fmha_bwd_dq_dk_dv_kernel_{F_idx}<true>{{}});
+}}
+
+template <typename Kernel>
+static auto make_fmha_bwd_launch_{F_idx}(Kernel kernel, const fmha_bwd_args& a)
+{{
+    using k_ = Kernel;
     auto [kargs, grids]                    = fmha_bwd_dq_dk_dv_create_kargs_and_grids<k_>(a);
     const dim3 blocks                      = k_::BlockSize();
     constexpr ck_tile::index_t kBlockPerCu = k_::kBlockPerCu;
-    // HCU移植: 旧 kernel 头无 kNeedsKernelPrezeroDqAcc / DqAccPrezeroKernel 内核预清零路径，
-    //          dq_acc 预清零交由 launcher (fmha_bwd.hpp) 负责，这里直接单 kernel launch。
-    return ck_tile::launch_kernel(
-        s, ck_tile::make_kernel<CK_TILE_MAX_THREAD_PER_BLOCK, kBlockPerCu, {F_arch.tag}>(k_{{}}, grids, blocks, 0, kargs));
+    return ck_tile::make_kernel<CK_TILE_MAX_THREAD_PER_BLOCK, kBlockPerCu, {F_arch.tag}>(
+        kernel, grids, blocks, 0, kargs);
+}}
+
+template <>
+float fmha_bwd_dq_dk_dv_<dq_dk_dv_trait_{F_idx}, {F_arch.tag}>(const ck_tile::stream_config& s, fmha_bwd_args a)
+{{
+    return dispatch_fmha_bwd_kernel_{F_idx}(a, [&](auto kernel) {{
+        if(s.log_level_ > 0)
+            std::cout << ", " << decltype(kernel)::GetName() << std::flush;
+        return ck_tile::launch_kernel(s, make_fmha_bwd_launch_{F_idx}(kernel, a));
+    }});
 }}
 
 template <>
 void fmha_bwd_dq_dk_dv_oneshot_<dq_dk_dv_trait_{F_idx}, {F_arch.tag}>(const ck_tile::stream_config& s, fmha_bwd_args a)
 {{
-    using k_                               = fmha_bwd_dq_dk_dv_kernel_{F_idx};
-    auto [kargs, grids]                    = fmha_bwd_dq_dk_dv_create_kargs_and_grids<k_>(a);
-    const dim3 blocks                      = k_::BlockSize();
-    constexpr ck_tile::index_t kBlockPerCu = k_::kBlockPerCu;
-    // HCU移植: 同上，去掉内核预清零分支。
-    ck_tile::make_kernel<CK_TILE_MAX_THREAD_PER_BLOCK, kBlockPerCu, {F_arch.tag}>(k_{{}}, grids, blocks, 0, kargs)(
-        ck_tile::stream_config{{s.stream_id_}});
+    dispatch_fmha_bwd_kernel_{F_idx}(a, [&](auto kernel) {{
+        make_fmha_bwd_launch_{F_idx}(kernel, a)(ck_tile::stream_config{{s.stream_id_}});
+    }});
 }}
 
 // HCU移植: 旧 kernel 头不提供 kMaxSeqLenQ / GetWorkspace* / NeedsZeroDqAcc 等较新上游接口。
@@ -218,7 +232,7 @@ bool fmha_bwd_dq_dk_dv_needs_zero_dq_acc_<dq_dk_dv_trait_{F_idx}, {F_arch.tag}>(
 template <>
 std::string fmha_bwd_dq_dk_dv_get_name_<dq_dk_dv_trait_{F_idx}, {F_arch.tag}>()
 {{
-    using k_ = fmha_bwd_dq_dk_dv_kernel_{F_idx};
+    using k_ = fmha_bwd_dq_dk_dv_kernel_{F_idx}<true>;
     return k_::GetName();
 }}
 
@@ -318,6 +332,100 @@ class FmhaBwdDQDKDVTileSize:
             + f"_w{self.F_wm0}x{self.F_wn0}x{self.F_wk0}_w{self.F_wm1}x{self.F_wn1}x{self.F_wk1}_o{self.F_occupancy}_maxq{self.max_seq_q}"
         )
 
+    # ------------------------------------------------------------------
+    # Register budget.
+    #
+    # dK and dV are the only accumulators that cannot be handed off to LDS
+    # between q iterations, so whatever they cost in registers is held for the
+    # entire hot loop and sets the floor on pressure. Everything else (Q, dO,
+    # S/P/dS, addresses) competes for what is left.
+    #
+    # This is not a style preference. On gfx936, d128 with bn0=128 put 128 of
+    # the 256 available VGPRs into dK+dV, and the compiled kernel came back
+    # with vgpr_count=256 and 642 spill slots (2 KB of private segment per
+    # thread). Halving bn0 to 64 dropped that to 216 slots. The bound below is
+    # what would have caught it at codegen time.
+    # ------------------------------------------------------------------
+    @property
+    def num_warps(self) -> int:
+        return self.F_rm0 * self.F_rn0 * self.F_rk0
+
+    def block_size(self, wave_size: int = 64) -> int:
+        return self.num_warps * wave_size
+
+    def dkv_acc_vgpr(self, wave_size: int = 64) -> int:
+        return (self.F_bhdq + self.F_bhdv) * self.F_bn0 // self.block_size(wave_size)
+
+    def vgpr_budget(self, wave_size: int = 64) -> int:
+        return 65536 // self.block_size(wave_size)
+
+    def issues(self, wave_size: int = 64) -> List[str]:
+        """Structural problems the pipeline template or the MMAC dispatcher would reject,
+        plus the register-pressure bound measured on gfx936."""
+        out: List[str] = []
+        if self.F_bk1 != self.F_bm0 or self.F_bk3 != self.F_bm0:
+            out.append("pipeline asserts kM0 == kK1 == kK3")
+        if self.F_bk0 != self.F_bhdq:
+            out.append("gemm0 must unroll the full qk head dim (bk0 == bhdq)")
+        if self.F_bk2 != self.F_bhdv:
+            out.append("gemm2 must unroll the full v head dim (bk2 == bhdv)")
+        for gemm, block_m, block_n, w_m, w_n, r_m, r_n in (
+            ("gemm0/2", self.F_bm0, self.F_bn0, self.F_wm0, self.F_wn0, self.F_rm0, self.F_rn0),
+            ("gemm1/3", self.F_bhdv, self.F_bn0, self.F_wm1, self.F_wn1, self.F_rm1, self.F_rn1),
+            ("gemm4", self.F_bm0, self.F_bhdq, self.F_wm0, self.F_wn0, self.F_rm2, self.F_rn2),
+        ):
+            if w_m % 16 or w_n % 16:
+                out.append(f"{gemm} warp tile {w_m}x{w_n} is not a multiple of the 16x16 MMAC")
+            if block_m % (w_m * r_m) or block_n % (w_n * r_n):
+                out.append(f"{gemm} warps do not tile {block_m}x{block_n} evenly")
+        used, budget = self.dkv_acc_vgpr(wave_size), self.vgpr_budget(wave_size)
+        if used * 2 >= budget:
+            out.append(
+                f"dK/dV accumulators need {used} of {budget} VGPR per thread; at half "
+                "the budget or more the loop spills (gfx936 d128 measured: bn0=128 -> 642 "
+                "spill slots, bn0=64 -> 216)"
+            )
+        return out
+
+
+def derive_dq_dk_dv_tile(
+    bm0: int,
+    bn0: int,
+    bhd: int,
+    warps: Tuple[int, int, int],
+    warp_tile: Tuple[int, int],
+    warps_trans: Tuple[int, int, int],
+    warp_tile_trans: Tuple[int, int],
+    warps_dq: Tuple[int, int, int],
+    wk0: int = 32,
+    wk1: int = 32,
+    bk4: int = 32,
+    occupancy: int = 1,
+    max_seq_q: int = 0,
+) -> FmhaBwdDQDKDVTileSize:
+    """Build a bwd dq_dk_dv tile from the design parameters, deriving the rest.
+
+    Only five things are actually free choices: the q block, the kv block, the
+    head dim, and the two warp layouts. Everything else follows from the
+    pipeline's own static_asserts (kM0 == kK1 == kK3, gemm0/2 unrolling the
+    full head dim) and from the fact that bhdq == bhdv for the fused kernel.
+    Spelling out all 25 fields by hand is what let a d128 entry keep bn0=128
+    and pay for it in spill slots.
+    """
+    return FmhaBwdDQDKDVTileSize(
+        bm0, bn0,          # F_bm0, F_bn0
+        bhd, bm0, bhd, bm0,  # F_bk0, F_bk1, F_bk2, F_bk3 (bk0/bk2 cover the head dim)
+        bk4,
+        bhd, bhd,          # F_bhdq, F_bhdv
+        *warps,            # F_rm0, F_rn0, F_rk0
+        *warps_trans,      # F_rm1, F_rn1, F_rk1
+        *warps_dq,         # F_rm2, F_rn2, F_rk2
+        warp_tile[0], warp_tile[1], wk0,
+        warp_tile_trans[0], warp_tile_trans[1], wk1,
+        occupancy,
+        max_seq_q,
+    )
+
 
 @dataclass(frozen=True)
 class FmhaBwdDQDKDVKernel:
@@ -339,6 +447,18 @@ class FmhaBwdDQDKDVKernel:
 
     @property
     def template(self) -> str:
+        unpadded_dispatch = ""
+        if (
+            self.F_arch.name in ("gfx936", "gfx938")
+            and self.F_mode == "batch"
+            and self.F_mask in ("s_no", "no")
+        ):
+            unpadded_dispatch = (
+                "    if(a.debug_dump_mode == 0 && a.seqlen_q > 0 && a.seqlen_k > 0 && "
+                f"a.seqlen_q % {self.F_tile.F_bm0} == 0 && "
+                f"a.seqlen_k % {self.F_tile.F_bn0} == 0)\n"
+                f"        return launch(fmha_bwd_dq_dk_dv_kernel_{self.F_idx}<false>{{}});\n"
+            )
         return FMHA_BWD_KERNEL_HEADER + FMHA_BWD_DQ_DK_DV_KERNEL_BODY.format(
             F_idx=self.F_idx,
             F_arch=self.F_arch,
@@ -346,6 +466,7 @@ class FmhaBwdDQDKDVKernel:
             F_dtype=BWD_DTYPE_MAP[self.F_dtype],
             F_bm0=self.F_tile.F_bm0,
             F_bn0=self.F_tile.F_bn0,
+            F_unpadded_dispatch=unpadded_dispatch,
             F_bk0=self.F_tile.F_bk0,
             F_bk1=self.F_tile.F_bk1,
             F_bk2=self.F_tile.F_bk2,
@@ -519,12 +640,45 @@ class KernelComponentFactoryGfx936(KernelComponentFactoryGfx9):
             return [
                 #                     bm0  bn0  bk0  bk1  bk2  bk3  bk4 bhdq bhdv
                 # d64 tile (same as upstream, verified working on gfx938)
-                FmhaBwdDQDKDVTileSize(  32, 128,  64,  32,  64,  32,  32,  64,  64, 1, 4, 1, 4, 1, 1, 1, 4, 1, 16, 16, 32, 16, 16, 16, 1),
-                # d128 tile: bk0=bhdq=128, bk2=bhdv=128, bk1=bk3=kM0=16, bk4=32
-                # G0(16,128,128) w16x16x32 KIter=4, G1(128,128,16) w16x16x16 KIter=1,
-                # G2(16,128,128) w16x16x32 KIter=4, G3(128,128,16) w16x16x16 KIter=1,
-                # G4(16,128,32)  w16x16x32 KIter=1, k4_loops=4
-                FmhaBwdDQDKDVTileSize(  16, 128, 128,  16, 128,  16,  32, 128, 128, 1, 4, 1, 4, 1, 1, 1, 4, 1, 16, 16, 32, 16, 16, 16, 1),
+                derive_dq_dk_dv_tile(
+                    32, 128, 64,
+                    warps=(1, 4, 1), warp_tile=(16, 16),
+                    warps_trans=(4, 1, 1), warp_tile_trans=(16, 16),
+                    warps_dq=(1, 4, 1),
+                    wk1=16,
+                ),
+                # d128 tile. 8 warps puts two waves on each SIMD; with 4 warps a
+                # single resident wave leaves every dependent chain exposed, which
+                # is the one lever that has moved this path before (fwd: 1 -> 4
+                # warps, 5.5x). dK/dV drops to 32 VGPR/thread because the
+                # accumulators are shared over twice the threads.
+                # The transposed gemms cannot use (8,1): their LDS read views
+                # derive MIterPerWarp = kN0 / (MWarp * 16), so 64 / (8 * 16)
+                # truncates to 0 and the transposed slice comes out empty. (4,2)
+                # over a 16x32 warp tile keeps that at 1 while still covering
+                # 128x64 with two M repeats.
+                # 32-row / 8-warp d128 tile, kept for reference. Both d128 entries
+                # generate the same dispatch condition, so only one may be enabled
+                # at a time or the first in the list silently wins.
+                # derive_dq_dk_dv_tile(
+                #     32, 64, 128,
+                #     warps=(2, 4, 1), warp_tile=(16, 16),
+                #     warps_trans=(4, 2, 1), warp_tile_trans=(16, 32),
+                #     warps_dq=(2, 4, 1),
+                # ),
+                # 16-row variant: 4 warps, 256 threads. LDS per CTA is what caps
+                # occupancy here, not registers: the 32-row tile needs 61,696 B and
+                # up to 16,384 B, both above the 32,768 B that two CTAs/CU would
+                # require. Every buffer in the stage1 bucket (Q, Q^T, dO, dO^T, LSE,
+                # D, dS) scales with kM0, so halving kM0 halves that bucket to just
+                # under the K+KT bucket (32,768 B), which is kM0-independent.
+                derive_dq_dk_dv_tile(
+                    16, 64, 128,
+                    warps=(1, 4, 1), warp_tile=(16, 16),
+                    warps_trans=(4, 1, 1), warp_tile_trans=(16, 16),
+                    warps_dq=(1, 4, 1),
+                    wk1=16,
+                ),
             ]  # fmt: skip
         return []
 

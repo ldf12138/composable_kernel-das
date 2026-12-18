@@ -10,6 +10,7 @@
 #include "ck_tile/ops/fmha/block/block_attention_bias_enum.hpp"
 #include "ck_tile/ops/fmha/pipeline/block_fmha_pipeline_qr_ks_vs_async_default_policy.hpp"
 #include "ck_tile/ops/fmha/pipeline/block_fmha_pipeline_reduce.hpp"
+#include "ck_tile/ops/fmha/pipeline/block_fmha_p_bridge.hpp"
 #include "ck_tile/ops/fmha/block/block_dropout.hpp"
 #include "ck_tile/ops/reduce/block/block_reduce.hpp"
 
@@ -481,7 +482,7 @@ struct BlockFmhaPipelineQRKSVSAsync
                 f_max,
                 -numeric<SMPLComputeDataType>::infinity()); // m_local = rowmax(S{j})
             // [HCU移植] 上游为 block_tile_reduce_sync，改为 MMAC 16-lane 行规约（见 block_fmha_pipeline_reduce.hpp）。
-            fmha_reduce_sync_16lane(m_local, f_max);
+            fmha_reduce_sync_16lane<Policy::template UseBasicCLayout<Problem>()>(m_local, f_max);
 
             const auto m_old = m; // m{j-1}
             tile_elementwise_inout(
@@ -569,7 +570,7 @@ struct BlockFmhaPipelineQRKSVSAsync
             auto rowsum_p = block_tile_reduce<SMPLComputeDataType>(
                 p_compute, sequence<1>{}, f_sum, SMPLComputeDataType{0}); // rowsum(Pcompute{j})
 
-            fmha_reduce_sync_16lane(rowsum_p, f_sum);
+            fmha_reduce_sync_16lane<Policy::template UseBasicCLayout<Problem>()>(rowsum_p, f_sum);
 
             // l{j}, Oacc{j}
             constexpr auto o_spans = decltype(o_acc)::get_distributed_spans();
@@ -605,7 +606,10 @@ struct BlockFmhaPipelineQRKSVSAsync
             {
                 auto randval_ptr =
                     reinterpret_cast<char*>(smem_ptr) + Policy::template GetSmemSizeKV<Problem>();
-                dropout.template Run<decltype(gemm_0), SMPLComputeDataType, RandValOutputDataType>(
+                dropout.template Run<decltype(gemm_0),
+                                     SMPLComputeDataType,
+                                     RandValOutputDataType,
+                                     Policy::template KeepRandvalInRegisters<Problem>()>(
                     randval_ptr,
                     seqlen_k_start + i_total_loops * kN0,
                     p_compute,
@@ -640,20 +644,31 @@ struct BlockFmhaPipelineQRKSVSAsync
             // LitLts QK C encoding: buffer[c*4+r] -> (row=4*(lane/16)+r, col=c*16+lane%16)
             // Basic QK C encoding:  buffer[c*4+r] -> (row=lane%16,       col=c*16+r*4+lane/16)
             // PV A encoding:        buffer[k]     -> (row=lane%16,       col=(lane/16)*16+k)
-            auto bridge_p = [&](auto& bridge_tile) {
+            auto bridge_p_via_lds = [&](auto& bridge_tile) {
                 auto* scratch = reinterpret_cast<PDataType*>(
                     reinterpret_cast<char*>(smem_ptr) +
                     Policy::template GetSmemSizeKVWithoutPBridge<Problem>());
                 constexpr index_t kRowStride = kN0;
-                int lane = get_lane_id();
+                // [HCU] The QK C layout is warp-relative: each warp owns 16 rows of the
+                // kM0 block, so the scratch offset must carry the warp's M index. With a
+                // single M warp this is 0 and the mapping is unchanged; with more than one
+                // the warps would otherwise overwrite each other's 16-row region.
+                constexpr index_t kMRowsPerWarp = 16;
+                constexpr index_t kMWarps       = Problem::kNumGemm0Warps;
+                static_assert(Problem::kNumGemm1Warps == kMWarps,
+                              "P-bridge requires equal M warp counts for gemm0 and gemm1");
+                static_assert(kM0 == kMRowsPerWarp * kMWarps,
+                              "P-bridge assumes one 16-row slice per M warp");
+                int lane   = get_lane_id();
+                int m_base = get_warp_id() * kMRowsPerWarp;
 
                 // Write: QK CWarpTensor -> LDS row-major (row, col). gfx938/gfx946 use the
                 // LitLts C layout; gfx928/gfx92a/gfx936 use the basic MMAC C layout.
                 for (int r = 0; r < 4; r++) {
 #if defined(__gfx938__) || defined(__gfx946__)
-                    int m_row = 4 * (lane / 16) + r;
+                    int m_row = m_base + 4 * (lane / 16) + r;
 #else
-                    int m_row = lane % 16;
+                    int m_row = m_base + lane % 16;
 #endif
                     for (int c = 0; c < 4; c++) {
 #if defined(__gfx938__) || defined(__gfx946__)
@@ -665,14 +680,37 @@ struct BlockFmhaPipelineQRKSVSAsync
                     }
                 }
 
-                __builtin_amdgcn_sched_barrier(0);
-                __builtin_amdgcn_s_barrier();
-                __builtin_amdgcn_sched_barrier(0);
+                // [HCU] The scratch region is warp-private (both the write and the
+                // read are offset by m_base = warp_id * 16), so the handoff only
+                // needs this wave's own LDS traffic to land. A CTA-wide s_barrier
+                // here serializes every warp on the slowest one for no reason.
+                lds_wait();
 
                 // Read: LDS row-major -> PV AWarpTensor layout
                 for (int k = 0; k < 16; k++) {
                     bridge_tile.get_thread_buffer()[k] =
-                        scratch[(lane % 16) * kRowStride + (lane / 16) * 16 + k];
+                        scratch[(m_base + lane % 16) * kRowStride + (lane / 16) * 16 + k];
+                }
+            };
+            auto bridge_p = [&](auto& bridge_tile) {
+                if constexpr(Policy::RegisterPBridge)
+                {
+                    static_assert(kN0 == 64 && kK1 == 64 && sizeof(PDataType) == 2);
+                    PDataType values[16];
+                    static_for<0, 16, 1>{}([&](auto i) {
+                        values[i] = bridge_tile.get_thread_buffer()[i];
+                    });
+                    if constexpr(kHasDropout)
+                        fmha_p_bridge::permute_lit_lts(values, get_lane_id());
+                    else
+                        fmha_p_bridge::permute(values, get_lane_id());
+                    static_for<0, 16, 1>{}([&](auto i) {
+                        bridge_tile.get_thread_buffer()[i] = values[i];
+                    });
+                }
+                else
+                {
+                    bridge_p_via_lds(bridge_tile);
                 }
             };
             bridge_p(p);
@@ -758,6 +796,19 @@ struct BlockFmhaPipelineQRKSVSAsync
             // tail
             {
                 block_sync_lds();
+                if constexpr(Policy::RegisterPBridge)
+                {
+                    static_assert(LdsSeq.at(number<0>{}) !=
+                                  LdsSeq.at(number<k0_loops + k1_loops - 1>{}));
+                    // The next K slot is disjoint from V, and the barrier
+                    // above has completed the last QK tile's LDS reads.
+                    if(i_total_loops < num_total_loop)
+                    {
+                        async_load_tile_raw(k_lds_store(LdsSeq.at(number<0>{})),
+                                            k_dram_window, k_oob_ck, k_pre_np);
+                        move_tile_window(k_dram_window, {0, kK0});
+                    }
+                }
                 gemm_1(
                     o_acc,
                     get_slice_tile(p, sequence<0, (k1_loops - 1) * kK1>{}, sequence<kM0, kN0>{}),
@@ -776,7 +827,7 @@ struct BlockFmhaPipelineQRKSVSAsync
                         sequence<(LdsSeq.at(number<k0_loops + k1_loops - 1>{}) + 1) * kN1, kK1>{}));
                 }
             }
-            if constexpr(k1_loops == 1)
+            if constexpr(k1_loops == 1 && !Policy::RegisterPBridge)
             {
                 if(i_total_loops < num_total_loop)
                 {

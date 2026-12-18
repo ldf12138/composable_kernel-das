@@ -186,6 +186,7 @@ struct BlockDropout
     template <typename BlockGemm,
               typename PComputeDataType,
               typename RandValOutputDataType,
+              bool KeepRandvalInRegisters = false,
               typename PComputeWindow,
               typename RandValDramWindow>
     CK_TILE_HOST_DEVICE void Run(void* randval_ptr,
@@ -225,8 +226,26 @@ struct BlockDropout
                              randval_lds_window.get_window_origin(),
                              p_compute.get_tile_distribution());
 
+        constexpr bool kSameDistribution =
+            std::is_same_v<decltype(randval_dist_generated.get_tile_distribution()),
+                           decltype(p_compute.get_tile_distribution())>;
+        static_assert(!KeepRandvalInRegisters || kSameDistribution);
+        const auto read_randval = [&] {
+            if constexpr(KeepRandvalInRegisters ||
+                         (std::is_same_v<typename BlockGemm::ADataType, half_t> && kSameDistribution))
+            {
+                return randval_dist_generated;
+            }
+            else
+            {
+                store_tile(randval_lds_window, randval_dist_generated);
+                block_sync_lds();
+                return load_tile(randval_lds_read_window);
+            }
+        };
+
         const int start_m0_idx = randval_dram_window.get_window_origin().at(number<0>{});
-        if(is_store_randval)
+        if(is_store_randval && !KeepRandvalInRegisters)
         {
             static_for<0, kMPerBlock / kMPerStep, 1>{}([&](auto i_m0) {
                 static_for<0, kNPerBlock / kNPerStep, 1>{}([&](auto i_n0) {
@@ -249,11 +268,7 @@ struct BlockDropout
                             randval_dist_generated(i_j_idx) = random_uint8_t[i_random_idx++];
                         });
                     });
-                    // save to LDS
-                    store_tile(randval_lds_window, randval_dist_generated);
-                    block_sync_lds();
-                    // read from LDS to register
-                    auto randval = load_tile(randval_lds_read_window);
+                    const auto randval = read_randval();
                     // save to Global
                     const auto randval_store = cast_tile<RandValOutputDataType>(randval);
                     store_tile(randval_dram_window, randval_store);
@@ -283,11 +298,15 @@ struct BlockDropout
                         randval_dist_generated(i_j_idx) = random_uint8_t[i_random_idx++];
                     });
                 });
-                // save to LDS
-                store_tile(randval_lds_window, randval_dist_generated);
-                block_sync_lds();
-                // read from LDS to register
-                auto randval                 = load_tile(randval_lds_read_window);
+                const auto randval = read_randval();
+                if constexpr(KeepRandvalInRegisters)
+                {
+                    if(is_store_randval)
+                    {
+                        store_tile(randval_dram_window, cast_tile<RandValOutputDataType>(randval));
+                        move_tile_window(randval_dram_window, {0, kNPerBlock});
+                    }
+                }
                 constexpr auto randval_spans = decltype(randval)::get_distributed_spans();
                 sweep_tile_span(randval_spans[number<0>{}], [&](auto idx0) {
                     sweep_tile_span(randval_spans[number<1>{}], [&](auto idx1) {
@@ -822,31 +841,94 @@ struct BlockDropoutBwdReplayHcu
     CK_TILE_HOST_DEVICE void Run(index_t start_m, index_t start_n, P& p, Window& window) const
     {
         auto random_tile = make_static_distributed_tensor<uint8_t>(p.get_tile_distribution());
-        constexpr auto spans = remove_cvref_t<P>::get_distributed_spans();
-        sweep_tile_span(spans[number<0>{}], [&](auto mi) {
-            sweep_tile_span(spans[number<1>{}], [&](auto ni) {
-                constexpr auto idx = make_tuple(mi, ni);
-                const auto coord =
-                    get_x_indices_from_distributed_indices(p.get_tile_distribution(), idx);
-                const auto m = start_m + coord.at(number<0>{});
-                const auto n = start_n + coord.at(number<1>{});
+        constexpr auto config = BlockGemm::Policy::template GetWarpGemmMWarpNWarp<
+            typename BlockGemm::Problem>();
+        using WarpGemm = remove_cvref_t<decltype(config.template at<0>())>;
+        using BlockShape = typename BlockGemm::BlockGemmShape;
+        using OutputTile = decltype(BlockGemm::MakeCOutputBlockTile(BlockGemm::MakeCBlockTile()));
+        using BasicCEncoding =
+            WarpGemmMmacF16F16F32_WT16x16x32_MR1NR1MI1NI1::CWarpOutputDstrEncoding;
+        constexpr index_t m_warps = config.template at<1>();
+        constexpr index_t n_warps = config.template at<2>();
+        constexpr index_t m_repeats = BlockShape::kM / (16 * m_warps);
+        constexpr index_t n_repeats = BlockShape::kN / (16 * n_warps);
+        if constexpr(get_warp_size() == 64 && WarpGemm::kM == 16 && WarpGemm::kN == 16 &&
+                     std::is_same_v<typename WarpGemm::CWarpOutputDstrEncoding, BasicCEncoding> &&
+                     std::is_same_v<typename P::StaticTileDistribution,
+                                    typename OutputTile::StaticTileDistribution> &&
+                     P::get_thread_buffer_size() == m_repeats * n_repeats * 4)
+        {
+            // The query and key origins are aligned by the backward tile loops.
+            const int lane = get_lane_id();
+            const int wave = get_warp_id();
+            const int first_row = start_m + (wave / n_warps) * 16;
+            const int first_col = start_n + (wave % n_warps) * 16;
+            philox generator(seed_, offset_ + lane);
+            static_for<0, m_repeats, 1>{}([&](auto m_repeat) {
+                const auto m = first_row + m_repeat * m_warps * 16;
+                static_for<0, n_repeats, 1>{}([&](auto n_repeat) {
+                    const auto n = first_col + n_repeat * n_warps * 16;
+                    const auto subsequence = static_cast<unsigned long long>(m / 16) |
+                                             (static_cast<unsigned long long>(n / 64) << 32);
+                    const auto record = generator.get_philox_4x32(subsequence);
+                    const int col_group = (n & 63) / 16;
 #if defined(__gfx938__)
-                const auto lane = n % 16 + 16 * ((m % 16) / 4);
-                const auto byte = (m % 4) * 4 + (n % 64) / 16;
+                    // One lane generates the four row bytes used from its forward record.
+                    // The backward C lanes gather the byte for their own row and column.
+                    const int shift = col_group * 8;
+                    const uint32_t bytes =
+                        ((record.x >> shift) & 255) | (((record.y >> shift) & 255) << 8) |
+                        (((record.z >> shift) & 255) << 16) | (((record.w >> shift) & 255) << 24);
+                    const int source_base = ((lane & 12) << 2) | (lane >> 4);
 #else
-                const auto lane = m % 16 + 16 * (n % 4);
-                const auto byte = (n % 64) / 4;
+                    const uint32_t bytes = col_group < 2
+                        ? (col_group == 0 ? record.x : record.y)
+                        : (col_group == 2 ? record.z : record.w);
 #endif
-                const unsigned long long subsequence =
-                    static_cast<unsigned long long>(m / 16) |
-                    (static_cast<unsigned long long>(n / 64) << 32);
-                uint8_t values[16];
-                philox generator(seed_, offset_ + lane);
-                generator.get_random_16x8(values, subsequence);
-                random_tile(idx) = values[byte];
-                p(idx) = values[byte] <= threshold_ ? p[idx] : -p[idx];
+                    static_for<0, 4, 1>{}([&](auto reg) {
+                        constexpr int i = (m_repeat * n_repeats + n_repeat) * 4 + reg;
+#if defined(__gfx938__)
+                        const auto random = static_cast<uint8_t>(
+                            warp_shuffle(bytes, source_base | (reg << 2)) >> ((lane & 3) * 8));
+#else
+                        const auto random = static_cast<uint8_t>(bytes >> (reg * 8));
+#endif
+                        if constexpr(IsStoreRandval)
+                            random_tile.get_thread_buffer()(number<i>{}) = random;
+                        auto& value = p.get_thread_buffer()(number<i>{});
+                        value = random <= threshold_ ? value : -value;
+                    });
+                });
             });
-        });
+        }
+        else
+        {
+            constexpr auto spans = remove_cvref_t<P>::get_distributed_spans();
+            sweep_tile_span(spans[number<0>{}], [&](auto mi) {
+                sweep_tile_span(spans[number<1>{}], [&](auto ni) {
+                    constexpr auto idx = make_tuple(mi, ni);
+                    const auto coord =
+                        get_x_indices_from_distributed_indices(p.get_tile_distribution(), idx);
+                    const auto m = start_m + coord.at(number<0>{});
+                    const auto n = start_n + coord.at(number<1>{});
+#if defined(__gfx938__)
+                    const auto lane = n % 16 + 16 * ((m % 16) / 4);
+                    const auto byte = (m % 4) * 4 + (n % 64) / 16;
+#else
+                    const auto lane = m % 16 + 16 * (n % 4);
+                    const auto byte = (n % 64) / 4;
+#endif
+                    const unsigned long long subsequence =
+                        static_cast<unsigned long long>(m / 16) |
+                        (static_cast<unsigned long long>(n / 64) << 32);
+                    uint8_t values[16];
+                    philox generator(seed_, offset_ + lane);
+                    generator.get_random_16x8(values, subsequence);
+                    random_tile(idx) = values[byte];
+                    p(idx) = values[byte] <= threshold_ ? p[idx] : -p[idx];
+                });
+            });
+        }
         if constexpr(IsStoreRandval)
         {
             auto output = make_tile_window(window.get_bottom_tensor_view(),

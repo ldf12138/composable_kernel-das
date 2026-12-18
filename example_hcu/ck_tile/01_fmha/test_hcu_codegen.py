@@ -140,6 +140,23 @@ class HcuCodegenTest(unittest.TestCase):
             combos = {(k.F_pipeline.F_skpad, k.F_pipeline.F_dropout) for k in kernels}
             self.assertTrue({('f', 'f'), ('t', 'f'), ('f', 't'), ('t', 't')} <= combos)
 
+    def test_fwd_register_p_bridge_covers_hcu_tiles_and_preserves_fallback(self):
+        policy = 'BlockFmhaPipelineQXKSVSCustomPolicy<true, true, false, 3, 3, true>'
+        _, kernels = fmha_fwd.get_fwd_blobs(
+            ['gfx938'], '*_lse*ntrload*nsink*', 4, [64, 128], 'simplified')
+        eligible = [k for k in kernels if policy in k.render()]
+        self.assertEqual({k.F_hdim for k in eligible}, {64, 128})
+        self.assertEqual({k.F_dtype for k in eligible}, {'fp16', 'bf16'})
+        self.assertEqual({k.F_pipeline.F_dropout for k in eligible}, {'f', 't'})
+        self.assertEqual({k.F_pipeline.F_mask for k in eligible}, {'s_no', 's_mask'})
+        self.assertEqual({k.F_pipeline.tag for k in eligible}, {'qr_async'})
+        self.assertTrue(any(k.F_pipeline.F_dropout == 't' for k in kernels))
+
+        for target in ('gfx936', 'gfx942'):
+            _, kernels = fmha_fwd.get_fwd_blobs([target], '', 4, [64, 128], 'simplified')
+            self.assertTrue(kernels)
+            self.assertTrue(all(policy not in k.render() for k in kernels))
+
     def test_fwd_api_dispatch_skpad_and_dropout(self):
         import tempfile
         from pathlib import Path
@@ -161,6 +178,76 @@ class HcuCodegenTest(unittest.TestCase):
         api = pool.api
         self.assertLess(api.index('t.hdim_q % 64 == 0'), api.index('t.hdim_q % 8 == 0'))
         self.assertLess(api.index('t.hdim_q % 8 == 0'), api.index('t.hdim_q % 1 == 0'))
+
+    def test_fused_bwd_unpadded_dispatch_uses_both_tile_lengths(self):
+        for arch in ('gfx936', 'gfx938', 'gfx942'):
+            _, _, kernels, _ = fmha_bwd.get_bwd_blobs(
+                [arch], '*psdv*@*psd*@*_pd1dv1*_ntrload*', 4, 'simplified', [64, 128])
+            self.assertTrue(kernels)
+            for kernel in kernels:
+                with self.subTest(arch=arch, kernel=kernel.name):
+                    code = kernel.template
+                    eligible = arch in ('gfx936', 'gfx938') and kernel.F_mask == 's_no'
+                    self.assertEqual('return launch(fmha_bwd_dq_dk_dv_kernel_'
+                                     f'{kernel.F_idx}<false>{{}});' in code, eligible)
+                    self.assertIn(f'fmha_bwd_dq_dk_dv_kernel_{kernel.F_idx}<true>{{}}', code)
+                    if eligible:
+                        self.assertIn('a.debug_dump_mode == 0', code)
+                        self.assertIn(f'a.seqlen_q % {kernel.F_tile.F_bm0} == 0', code)
+                        self.assertIn(f'a.seqlen_k % {kernel.F_tile.F_bn0} == 0', code)
+                        self.assertEqual(code.count(f'dispatch_fmha_bwd_kernel_{kernel.F_idx}('), 3)
+
+    def test_bwd_tile_derivation_matches_hand_written_tables(self):
+        """derive_dq_dk_dv_tile must reproduce the tables it replaced, name and all.
+
+        The generated translation unit is keyed on the tile name, so a silent
+        drift here would rename every bwd kernel.
+        """
+        tiles = fmha_bwd.KernelComponentFactoryGfx936.get_dq_dk_dv_tiles('fp16', 'f')
+        expected = [
+            # d64
+            'b32x128x64x32x64x32x32x64x64_r1x4x1_r4x1x1_r1x4x1'
+            '_w16x16x32_w16x16x16_o1_maxq0',
+            # d128, 4 warps. 16-row block keeps the stage1 LDS bucket (Q, Q^T, dO,
+            # dO^T, LSE, D, dS -- all of which scale with kM0) under the 32,768 B
+            # that two CTAs/CU need. The transposed gemms must put one warp on the
+            # kM0 axis, hence (4,1,1) over a 16x16 warp tile.
+            'b16x64x128x16x128x16x32x128x128_r1x4x1_r4x1x1_r1x4x1'
+            '_w16x16x32_w16x16x16_o1_maxq0',
+        ]
+        self.assertEqual([t.name for t in tiles], expected)
+
+    def test_bwd_tile_flags_register_pressure(self):
+        """The d128 shift from bn0=128 to bn0=64 was forced by spills on gfx936.
+
+        dK and dV stay in registers across the whole q loop, so their size has to
+        leave room for everything else. Keep that checkable instead of re-learning
+        it from a 642-slot spill report.
+        """
+        def tile(bn0, warp_tile):
+            return fmha_bwd.derive_dq_dk_dv_tile(
+                32, bn0, 128,
+                warps=(2, 2, 1), warp_tile=warp_tile,
+                warps_trans=(4, 1, 1), warp_tile_trans=(16, 64),
+                warps_dq=(2, 2, 1),
+            )
+
+        overflowing = tile(128, (16, 64))
+        self.assertEqual(overflowing.dkv_acc_vgpr(), 128)
+        self.assertEqual(overflowing.vgpr_budget(), 256)
+        self.assertTrue(any('VGPR' in issue for issue in overflowing.issues()))
+
+        fitting = tile(64, (16, 32))
+        self.assertEqual(fitting.dkv_acc_vgpr(), 64)
+        self.assertEqual([i for i in fitting.issues() if 'VGPR' in i], [])
+
+    def test_hcu_bwd_tables_are_structurally_valid(self):
+        for target in ('gfx936', 'gfx938', 'gfx946'):
+            factory = fmha_bwd.get_factory(target)
+            for dtype in ('fp16', 'bf16'):
+                for tile in factory.get_dq_dk_dv_tiles(dtype, 'f'):
+                    with self.subTest(target=target, dtype=dtype, tile=tile.name):
+                        self.assertEqual(tile.issues(), [])
 
     def test_target_features_and_generic_fallback(self):
         for module in self.modules:

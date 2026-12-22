@@ -26,10 +26,11 @@ namespace ck_tile {
 
 struct BlockFmhaBwdPipelineDefaultPolicy
 {
-    // [HCU移植] G0: Q@K^T → S。上游用 WarpGemmMfmaDispatcher，HCU 改为
-    // WarpGemmMmacDispatcher（追加 MRepeat=NRepeat=MInterleave=NInterleave=1）。
-    // BWD 所有 GEMM 的 warp tile 均为 16x16(K=32或16)，对应 MMAC dispatcher
-    // 中新增的 16x16x32/16x16x16 basic（非 lit_lts）条目。
+    // [HCU port] Upstream selects the warp gemm with WarpGemmMfmaDispatcher; HCU
+    // uses WarpGemmMmacDispatcher. One MMAC covers 16x16, so the repeat counts
+    // follow from the warp tile itself: M = MRepeat * MInterleave * 16 and
+    // N = NRepeat * NInterleave * 16. Interleave stays 1, which keeps the plain
+    // 16x16 tiles on the MR1NR1 entry and maps 16x64 onto the existing MR1NR4 one.
     template <typename Problem>
     CK_TILE_HOST_DEVICE static constexpr auto GetQKBlockGemm()
     {
@@ -52,7 +53,9 @@ struct BlockFmhaBwdPipelineDefaultPolicy
             Problem::BlockFmhaShape::Gemm0WarpTile::at(number<1>{}),
             Problem::BlockFmhaShape::Gemm0WarpTile::at(number<2>{}),
             false,
-            1, 1, 1, 1>;
+            Problem::BlockFmhaShape::Gemm0WarpTile::at(number<0>{}) / 16,
+            Problem::BlockFmhaShape::Gemm0WarpTile::at(number<1>{}) / 16,
+            1, 1>;
 
         using BlockGemmPolicy =
             BlockGemmARegBRegCRegV1CustomPolicy<typename Problem::QDataType,
@@ -91,7 +94,9 @@ struct BlockFmhaBwdPipelineDefaultPolicy
                                    Problem::BlockFmhaShape::Gemm1WarpTile::at(number<1>{}),
                                    Problem::BlockFmhaShape::Gemm1WarpTile::at(number<2>{}),
                                    false,
-                                   1, 1, 1, 1>;
+                                   Problem::BlockFmhaShape::Gemm1WarpTile::at(number<0>{}) / 16,
+                                   Problem::BlockFmhaShape::Gemm1WarpTile::at(number<1>{}) / 16,
+                                   1, 1>;
 
         using BlockGemmPolicy =
             BlockGemmARegBRegCRegV1CustomPolicy<typename Problem::GemmDataType,
@@ -125,7 +130,9 @@ struct BlockFmhaBwdPipelineDefaultPolicy
             Problem::BlockFmhaShape::Gemm2WarpTile::at(number<1>{}),
             Problem::BlockFmhaShape::Gemm2WarpTile::at(number<2>{}),
             false,
-            1, 1, 1, 1>;
+            Problem::BlockFmhaShape::Gemm2WarpTile::at(number<0>{}) / 16,
+            Problem::BlockFmhaShape::Gemm2WarpTile::at(number<1>{}) / 16,
+            1, 1>;
 
         using BlockGemmPolicy =
             BlockGemmARegBRegCRegV1CustomPolicy<typename Problem::OGradDataType,
@@ -162,7 +169,9 @@ struct BlockFmhaBwdPipelineDefaultPolicy
                                    Problem::BlockFmhaShape::Gemm3WarpTile::at(number<1>{}),
                                    Problem::BlockFmhaShape::Gemm3WarpTile::at(number<2>{}),
                                    false,
-                                   1, 1, 1, 1>;
+                                   Problem::BlockFmhaShape::Gemm3WarpTile::at(number<0>{}) / 16,
+                                   Problem::BlockFmhaShape::Gemm3WarpTile::at(number<1>{}) / 16,
+                                   1, 1>;
 
         using BlockGemmPolicy =
             BlockGemmARegBRegCRegV1CustomPolicy<typename Problem::GemmDataType,
@@ -196,7 +205,9 @@ struct BlockFmhaBwdPipelineDefaultPolicy
                                    Problem::BlockFmhaShape::Gemm4WarpTile::at(number<1>{}),
                                    Problem::BlockFmhaShape::Gemm4WarpTile::at(number<2>{}),
                                    false,
-                                   1, 1, 1, 1>;
+                                   Problem::BlockFmhaShape::Gemm4WarpTile::at(number<0>{}) / 16,
+                                   Problem::BlockFmhaShape::Gemm4WarpTile::at(number<1>{}) / 16,
+                                   1, 1>;
 
         using BlockGemmPolicy =
             BlockGemmARegBRegCRegV1CustomPolicy<typename Problem::GemmDataType,
@@ -1675,7 +1686,6 @@ struct BlockFmhaBwdPipelineDefaultPolicy
         constexpr index_t smem_size_qt   = GetSmemSizeQT<Problem>();
         constexpr index_t smem_size_lse  = GetSmemSizeLSE<Problem>();
         constexpr index_t smem_size_k    = GetSmemSizeK<Problem>();
-        constexpr index_t smem_size_kt   = GetSmemSizeKT<Problem>();
         constexpr index_t smem_size_v    = GetSmemSizeV<Problem>();
         constexpr index_t smem_size_do   = GetSmemSizeOGrad<Problem>();
         constexpr index_t smem_size_dot  = GetSmemSizeOGradT<Problem>();
@@ -1683,7 +1693,9 @@ struct BlockFmhaBwdPipelineDefaultPolicy
         constexpr index_t smem_size_ds   = GetSmemSizeSGrad<Problem>();
         constexpr index_t smem_size_bias = GetSmemSizeBias<Problem>();
 
-        constexpr index_t smem_size_stage0_0 = smem_size_k + smem_size_kt;
+        // KT is a prologue-only LDS staging copy: both K and KT are held in registers
+        // for the whole loop, so the transposed copy reuses K's buffer.
+        constexpr index_t smem_size_stage0_0 = smem_size_k;
         constexpr index_t smem_size_stage0_1 = smem_size_v;
         constexpr index_t smem_size_stage1   = smem_size_qt + smem_size_q + +smem_size_dot +
                                              smem_size_do + smem_size_lse + smem_size_d +

@@ -1144,6 +1144,11 @@ struct FmhaBwdDQDKDVKernel
                 return FmhaMask{kargs.seqlen_q, kargs.seqlen_k};
         }();
 
+#if defined(CK_TILE_FMHA_BWD_DISABLE_DEBUG_DUMP)
+        constexpr index_t debug_dump_mode = 0;
+#else
+        const auto debug_dump_mode = kargs.debug_dump_mode;
+#endif
         auto [dk_acc_tile, dv_acc_tile] = FmhaPipeline{}(q_dram_window,
                                                          k_dram_window,
                                                          v_dram_window,
@@ -1163,7 +1168,7 @@ struct FmhaBwdDQDKDVKernel
                                                          scale_rp_undrop,
                                                          smem_ptr,
                                                          dropout,
-                                                         kargs.debug_dump_mode);
+                                                         debug_dump_mode);
 
         auto dk_dram = [&]() {
             const auto dk_dram_naive = make_naive_tensor_view<address_space_enum::global>(

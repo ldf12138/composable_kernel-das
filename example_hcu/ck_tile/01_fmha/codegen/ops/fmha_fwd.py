@@ -126,8 +126,7 @@ using fmha_pipeline_problem = ck_tile::BlockFmhaPipelineProblem<
     fmha_mask,
     fmha_traits>;
 
-using fmha_pipeline = {F_pipeline}<
-    fmha_pipeline_problem>;
+{F_pipeline_decl}
 
 using fmha_epilogue =
     ck_tile::Default2DEpilogue<ck_tile::Default2DEpilogueProblem<typename FmhaFwdTypeConfig<fmha_dtype>::OaccDataType,
@@ -731,9 +730,33 @@ class FmhaFwdKernel:
             F_mode=MODE_MAP[self.F_mode],
             F_trload=BOOL_MAP[self.F_pipeline.F_trload],
             F_pipeline=PIPELINE_MAP[self.F_pipeline.tag],
+            F_pipeline_decl=self.pipeline_declaration,
             F_kernel=self._get_cpp_kernel_class_name(self.F_pipeline.tag),
             F_kargs_creator=self._get_cpp_kargs_creator_func_name(self.F_pipeline.tag),
             F_sink=BOOL_MAP[self.F_pipeline.F_sink],
+        )
+
+    @property
+    def pipeline_declaration(self) -> str:
+        pipeline = PIPELINE_MAP[self.F_pipeline.tag]
+        default = f"using fmha_pipeline = {pipeline}<\n    fmha_pipeline_problem>;"
+        tile = self.F_tile
+        if (
+            # self.F_arch.name != "gfx938"
+            # or
+            self.F_pipeline.tag != "qr_async"
+            or self.F_dtype not in ("fp16", "bf16")
+            or (tile.F_bk0, tile.F_bk0max) not in ((32, 64), (32, 128))
+            or (tile.F_bn0, tile.F_bk1) != (64, 64)
+            or (tile.F_wm0, tile.F_wn0, tile.F_wm1, tile.F_wk1) != (16, 64, 16, 64)
+            or (tile.F_rn0, tile.F_rk0, tile.F_rn1, tile.F_rk1) != (1, 1, 1, 1)
+            or tile.F_rm0 != tile.F_rm1
+            or tile.F_bm0 != 16 * tile.F_rm0
+        ):
+            return default
+        return (
+            f"using fmha_pipeline = {pipeline}<fmha_pipeline_problem,\n"
+            "    ck_tile::BlockFmhaPipelineQXKSVSCustomPolicy<true, true, false, 3, 3, true>>;"
         )
 
     @property
@@ -1220,7 +1243,28 @@ class KernelComponentFactoryGfx936(KernelComponentFactoryGfx9):
                         32,
                         64,
                         -1,
-                    )
+                    ),
+                    FmhaFwdTileSize(
+                        64,
+                        64,
+                        32,
+                        32,
+                        64,
+                        64,
+                        4,
+                        1,
+                        1,
+                        4,
+                        1,
+                        1,
+                        16,
+                        64,
+                        32,
+                        16,
+                        32,
+                        64,
+                        -1,
+                    ),
                 ],
                 (128, 128): [
                     FmhaFwdTileSize(
@@ -1243,7 +1287,28 @@ class KernelComponentFactoryGfx936(KernelComponentFactoryGfx9):
                         32,
                         64,
                         -1,
-                    )
+                    ),
+                    FmhaFwdTileSize(
+                        128,
+                        64,
+                        32,
+                        32,
+                        64,
+                        128,
+                        8,
+                        1,
+                        1,
+                        8,
+                        1,
+                        1,
+                        16,
+                        64,
+                        32,
+                        16,
+                        32,
+                        64,
+                        -1,
+                    ),
                 ],
             }
 

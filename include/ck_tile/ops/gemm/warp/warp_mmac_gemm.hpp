@@ -33,6 +33,14 @@ using WarpGemmMmacF16F16F32_WT16x64x32_MR1NR1MI1NI4 = WarpGemmImpl<
 using WarpGemmMmacF16F16F32_WT16x32x64_MR1NR2MI1NI1 = WarpGemmImpl<
     WarpGemmAttributeMmacIterateK<WarpGemmAttributeMmacImplF16F16F32M16N16K16, 1, 2, 1, 1, 4>>;
 
+// [HCU移植] 16x32x32: half-width twin of 16x64x32 above. FMHA BWD keeps dK/dV
+// accumulators live across the whole q loop, so a 64-wide warp tile in a
+// 64-row KV block needs this to fit the register budget.
+using WarpGemmMmacF16F16F32_WT16x32x32_MR1NR2MI1NI1 = WarpGemmImpl<
+    WarpGemmAttributeMmacIterateK<WarpGemmAttributeMmacImplF16F16F32M16N16K16, 1, 2, 1, 1, 2>>;
+using WarpGemmMmacBF16BF16F32_WT16x32x32_MR1NR2MI1NI1 = WarpGemmImpl<
+    WarpGemmAttributeMmacIterateK<WarpGemmAttributeMmacImplBf16Bf16F32M16N16K16, 1, 2, 1, 1, 2>>;
+
 // [HCU移植] 以下 _FMHA 别名为 FMHA 移植新增：与上面 QK(16x64x32)/PV(16x32x64) 形状相同，
 // 但基于 WarpGemmAttributeMmacIterateKCRaw（裸硬件 C 布局），供 FMHA 流水线在寄存器内直接
 // 消费；普通别名保留基类 C 布局给 GEMM example，两套不可混用。

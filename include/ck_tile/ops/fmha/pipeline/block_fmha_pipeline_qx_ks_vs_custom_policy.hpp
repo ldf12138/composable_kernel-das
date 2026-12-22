@@ -7,6 +7,7 @@
 
 #include "ck_tile/core.hpp"
 #include "ck_tile/ops/common/tensor_layout.hpp"
+#include "ck_tile/ops/fmha/block/block_dropout.hpp"
 #include "ck_tile/ops/gemm/block/block_gemm_problem.hpp"
 #include "ck_tile/ops/gemm/pipeline/gemm_pipeline_problem.hpp"
 #include "ck_tile/ops/gemm/pipeline/tile_gemm_shape.hpp"
@@ -91,7 +92,7 @@ struct BlockFmhaPipelineQXCustomPolicy</* QLoadOnce = */ true>
         }
     }
 
-    template <typename Problem>
+    template <typename Problem, bool BasicCLayout = false>
     CK_TILE_HOST_DEVICE static constexpr auto GetQKBlockGemm()
     {
         using GemmProblem =
@@ -116,25 +117,25 @@ struct BlockFmhaPipelineQXCustomPolicy</* QLoadOnce = */ true>
                          (std::is_same_v<typename Problem::QDataType, bf16_t> &&
                           std::is_same_v<typename Problem::KDataType, bf16_t>))
             {
-                // [HCU移植] QK GEMM 选择 warp gemm：上游用 MFMA 32x32 SwizzleB/TransposedC 系列，
-                // HCU 改为 MMAC 16x64x32。gfx938/gfx946 用 _GFX938(lit_lts)，其余 basic 架构用
-                // _FMHA（裸 C 布局）。当前仅支持 16x64x32，fp8 路径暂缓。
                 static_assert(std::is_same_v<typename Problem::SaccDataType, float>);
                 static_assert(WarpGemmM == 16 && WarpGemmN == 64 && WarpGemmK == 32,
                               "HCU FMHA QK bring-up currently supports only MMAC 16x64x32.");
 #if defined(__gfx938__) || defined(__gfx946__)
-                if constexpr(std::is_same_v<typename Problem::QDataType, half_t>)
-                    return WarpGemmMmacF16F16F32_WT16x64x32_MR1NR4MI1NI1_GFX938{};
+                if constexpr(!BasicCLayout)
+                {
+                    if constexpr(std::is_same_v<typename Problem::QDataType, half_t>)
+                        return WarpGemmMmacF16F16F32_WT16x64x32_MR1NR4MI1NI1_GFX938{};
+                    else
+                        return WarpGemmMmacBF16BF16F32_WT16x64x32_MR1NR4MI1NI1_GFX938{};
+                }
                 else
-                    return WarpGemmMmacBF16BF16F32_WT16x64x32_MR1NR4MI1NI1_GFX938{};
-#else
-                // Basic-MMAC archs (gfx936/gfx928/gfx92a): use the dedicated FMHA C-layout
-                // warp gemm so the standalone GEMM examples keep the base C layout.
-                if constexpr(std::is_same_v<typename Problem::QDataType, half_t>)
-                    return WarpGemmMmacF16F16F32_WT16x64x32_MR1NR4MI1NI1_FMHA{};
-                else
-                    return WarpGemmMmacBF16BF16F32_WT16x64x32_MR1NR4MI1NI1_FMHA{};
 #endif
+                {
+                    if constexpr(std::is_same_v<typename Problem::QDataType, half_t>)
+                        return WarpGemmMmacF16F16F32_WT16x64x32_MR1NR4MI1NI1_FMHA{};
+                    else
+                        return WarpGemmMmacBF16BF16F32_WT16x64x32_MR1NR4MI1NI1_FMHA{};
+                }
             }
             else if constexpr(std::is_same_v<typename Problem::QDataType, fp8_t> &&
                               std::is_same_v<typename Problem::KDataType, fp8_t> &&
@@ -296,7 +297,8 @@ template <bool QLoadOnce_,
           bool AsyncCopyK_,
           bool AsyncCopyV_,
           index_t NumPrefetchK_,
-          index_t NumPrefetchV_>
+          index_t NumPrefetchV_,
+          bool RegisterPBridge_ = false>
 struct BlockFmhaPipelineQXKSVSCustomPolicy : BlockFmhaPipelineQXCustomPolicy<QLoadOnce_>
 {
     static constexpr bool AsyncCopyK = AsyncCopyK_;
@@ -304,8 +306,42 @@ struct BlockFmhaPipelineQXKSVSCustomPolicy : BlockFmhaPipelineQXCustomPolicy<QLo
 
     static constexpr index_t NumPrefetchK = NumPrefetchK_;
     static constexpr index_t NumPrefetchV = NumPrefetchV_;
+    static constexpr bool RegisterPBridge = RegisterPBridge_;
+    template <typename Problem>
+    CK_TILE_HOST_DEVICE static constexpr bool UseBasicCLayout()
+    {
+        // Dropout replay uses the existing forward MMAC lane layout.
+        if constexpr(RegisterPBridge)
+            return !Problem::kHasDropout;
+        else
+            return false;
+    }
+
 
     using QXPolicy = BlockFmhaPipelineQXCustomPolicy<QLoadOnce_>;
+
+    template <typename Problem>
+    CK_TILE_HOST_DEVICE static constexpr auto GetQKBlockGemm()
+    {
+        if constexpr(UseBasicCLayout<Problem>())
+            return QXPolicy::template GetQKBlockGemm<Problem, true>();
+        else
+            return QXPolicy::template GetQKBlockGemm<Problem>();
+    }
+
+    template <typename Problem>
+    CK_TILE_HOST_DEVICE static constexpr bool KeepRandvalInRegisters()
+    {
+        if constexpr(RegisterPBridge && Problem::kHasDropout)
+        {
+            constexpr auto qk = GetQKBlockGemm<Problem>();
+            using RandvalDistribution = decltype(BlockDropout::MakeRandValTileDistribution<
+                                                  decltype(qk)>());
+            using ProbabilityDistribution = typename decltype(qk.MakeCBlockTile())::StaticTileDistribution;
+            return std::is_same_v<RandvalDistribution, ProbabilityDistribution>;
+        }
+        return false;
+    }
 
     template <index_t k_prefetches_, index_t v_prefetches_, index_t k_loops_, index_t v_loops_>
     struct LdsBufferSequence
@@ -356,7 +392,21 @@ struct BlockFmhaPipelineQXKSVSCustomPolicy : BlockFmhaPipelineQXCustomPolicy<QLo
         constexpr index_t k0_loops = kQKHeaddim / kK0;
         constexpr index_t k1_loops = kN0 / kK1;
 
-        return typename LdsBufferSequence<NumPrefetchK, NumPrefetchV, k0_loops, k1_loops>::type{};
+        if constexpr(RegisterPBridge)
+        {
+            static_assert(NumPrefetchK == 3 && NumPrefetchV == 3 && k1_loops == 1);
+            static_assert(k0_loops == 2 || k0_loops == 4);
+            // V must not share the final K slot or either K slot written
+            // before the first CTA barrier of the next iteration.
+            if constexpr(k0_loops == 2)
+                return sequence<0, 1, 2>{};
+            else
+                return sequence<0, 1, 2, 0, 2>{};
+        }
+        else
+        {
+            return typename LdsBufferSequence<NumPrefetchK, NumPrefetchV, k0_loops, k1_loops>::type{};
+        }
     }
 
     template <typename Problem>
@@ -437,6 +487,14 @@ struct BlockFmhaPipelineQXKSVSCustomPolicy : BlockFmhaPipelineQXCustomPolicy<QLo
     }
 
     template <typename Problem>
+    CK_TILE_HOST_DEVICE static constexpr index_t GetAsyncKTileWidth()
+    {
+        // The register bridge uses one PV tile. Its K prefetch only needs
+        // the columns consumed by the current QK tile.
+        return RegisterPBridge ? Problem::BlockFmhaShape::kK0 : Problem::BlockFmhaShape::kK1;
+    }
+
+    template <typename Problem>
     CK_TILE_HOST_DEVICE static constexpr auto GetSingleSmemElementSpaceSize()
     {
         // this function assume K/V can share smem
@@ -448,7 +506,7 @@ struct BlockFmhaPipelineQXKSVSCustomPolicy : BlockFmhaPipelineQXCustomPolicy<QLo
             else
             {
                 constexpr index_t kNPerBlock = Problem::BlockFmhaShape::kN0;
-                constexpr index_t kKPerBlock = Problem::BlockFmhaShape::kK1;
+                constexpr index_t kKPerBlock = GetAsyncKTileWidth<Problem>();
                 constexpr index_t NumWarps   = Problem::BlockFmhaShape::NumWarps;
                 constexpr index_t warpSize   = ck_tile::get_warp_size();
 
@@ -515,7 +573,7 @@ struct BlockFmhaPipelineQXKSVSCustomPolicy : BlockFmhaPipelineQXCustomPolicy<QLo
     {
         // K is always k-major, we use async-copy to load into LDS
         constexpr index_t kNPerBlock = Problem::BlockFmhaShape::kN0;
-        constexpr index_t kKPerBlock = Problem::BlockFmhaShape::kK1;
+        constexpr index_t kKPerBlock = GetAsyncKTileWidth<Problem>();
         constexpr index_t kBlockSize = Problem::kBlockSize;
         constexpr index_t NumWarps   = Problem::BlockFmhaShape::NumWarps;
         constexpr index_t warpSize   = ck_tile::get_warp_size();
@@ -570,7 +628,7 @@ struct BlockFmhaPipelineQXKSVSCustomPolicy : BlockFmhaPipelineQXCustomPolicy<QLo
     {
         // K is always k-major, we use async-copy to load into LDS
         constexpr index_t kNPerBlock = Problem::BlockFmhaShape::kN0;
-        constexpr index_t kKPerBlock = Problem::BlockFmhaShape::kK1;
+        constexpr index_t kKPerBlock = GetAsyncKTileWidth<Problem>();
         constexpr index_t kBlockSize = Problem::kBlockSize;
         constexpr index_t NumWarps   = Problem::BlockFmhaShape::NumWarps;
         constexpr index_t warpSize   = ck_tile::get_warp_size();
@@ -617,7 +675,7 @@ struct BlockFmhaPipelineQXKSVSCustomPolicy : BlockFmhaPipelineQXCustomPolicy<QLo
     {
         // K is always k-major, we use async-copy to load into LDS
         constexpr index_t kNPerBlock = Problem::BlockFmhaShape::kN0;
-        constexpr index_t kKPerBlock = Problem::BlockFmhaShape::kK1;
+        constexpr index_t kKPerBlock = GetAsyncKTileWidth<Problem>();
         constexpr index_t kBlockSize = Problem::kBlockSize;
         constexpr index_t NumWarps   = Problem::BlockFmhaShape::NumWarps;
         constexpr index_t warpSize   = ck_tile::get_warp_size();
@@ -732,6 +790,9 @@ struct BlockFmhaPipelineQXKSVSCustomPolicy : BlockFmhaPipelineQXCustomPolicy<QLo
     template <typename Problem>
     CK_TILE_HOST_DEVICE static constexpr ck_tile::index_t GetSmemSizePBridge()
     {
+        if constexpr(RegisterPBridge)
+            return 0;
+
         constexpr index_t p_scratch_size = Problem::BlockFmhaShape::kM0 *
                                            Problem::BlockFmhaShape::kN0 *
                                            sizeof(typename Problem::PDataType);
@@ -758,7 +819,7 @@ struct BlockFmhaPipelineQXKSVSCustomPolicy : BlockFmhaPipelineQXCustomPolicy<QLo
         enable_if_t<std::is_convertible_v<decltype(Problem::kHasDropout), bool>, ck_tile::index_t>
         GetSmemSizeDropout(int)
     {
-        if constexpr(Problem::kHasDropout)
+        if constexpr(Problem::kHasDropout && !KeepRandvalInRegisters<Problem>())
         {
             constexpr auto gemm_0 = QXPolicy::template GetQKBlockGemm<Problem>();
             constexpr auto config =
@@ -811,7 +872,7 @@ struct BlockFmhaPipelineQXKSVSCustomPolicy : BlockFmhaPipelineQXCustomPolicy<QLo
         else
         {
             constexpr index_t kNPerBlock = Problem::BlockFmhaShape::kN0;
-            constexpr index_t kKPerBlock = Problem::BlockFmhaShape::kK1;
+            constexpr index_t kKPerBlock = GetAsyncKTileWidth<Problem>();
             constexpr index_t kBlockSize = Problem::kBlockSize;
             constexpr index_t NumWarps   = Problem::BlockFmhaShape::NumWarps;
             constexpr index_t warpSize   = ck_tile::get_warp_size();
@@ -998,10 +1059,11 @@ struct BlockFmhaPipelineQXKSVSCustomPolicy : BlockFmhaPipelineQXCustomPolicy<QLo
                 static_assert(WarpGemmM == 16 && WarpGemmN == 32 && WarpGemmK == 64,
                               "HCU FMHA PV bring-up currently supports only MMAC 16x32x64.");
 #if defined(__gfx938__) || defined(__gfx946__)
-                return WarpGemmMmacF16F16F32_WT16x32x64_MR1NR2MI1NI1_TRANSC_GFX938{};
-#else
-                return WarpGemmMmacF16F16F32_WT16x32x64_MR1NR2MI1NI1_FMHA{};
+                if constexpr(!UseBasicCLayout<Problem>())
+                    return WarpGemmMmacF16F16F32_WT16x32x64_MR1NR2MI1NI1_TRANSC_GFX938{};
+                else
 #endif
+                    return WarpGemmMmacF16F16F32_WT16x32x64_MR1NR2MI1NI1_FMHA{};
             }
             else if constexpr(std::is_same_v<typename Problem::PDataType, bf16_t> &&
                               std::is_same_v<typename Problem::VDataType, bf16_t> &&
@@ -1010,10 +1072,11 @@ struct BlockFmhaPipelineQXKSVSCustomPolicy : BlockFmhaPipelineQXCustomPolicy<QLo
                 static_assert(WarpGemmM == 16 && WarpGemmN == 32 && WarpGemmK == 64,
                               "HCU FMHA PV bring-up currently supports only MMAC 16x32x64.");
 #if defined(__gfx938__) || defined(__gfx946__)
-                return WarpGemmMmacBF16BF16F32_WT16x32x64_MR1NR2MI1NI1_TRANSC_GFX938{};
-#else
-                return WarpGemmMmacBF16BF16F32_WT16x32x64_MR1NR2MI1NI1_FMHA{};
+                if constexpr(!UseBasicCLayout<Problem>())
+                    return WarpGemmMmacBF16BF16F32_WT16x32x64_MR1NR2MI1NI1_TRANSC_GFX938{};
+                else
 #endif
+                    return WarpGemmMmacBF16BF16F32_WT16x32x64_MR1NR2MI1NI1_FMHA{};
             }
             else
             {

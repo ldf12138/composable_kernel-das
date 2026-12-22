@@ -101,9 +101,84 @@ struct BlockFmhaBwdDQDKDVPipelineKRKTRVR
 
     static constexpr const char* name = "kr_ktr_vr";
 
+    static constexpr bool kCoalesceDQ =
+        std::is_same_v<Policy, BlockFmhaBwdPipelineDefaultPolicy> && get_warp_size() == 64 &&
+        std::is_same_v<typename BlockFmhaShape::Gemm4WarpTile, sequence<16, 16, 32>> &&
+        std::is_same_v<AccDataType, float> && std::is_same_v<GemmDataType, KDataType> &&
+        (std::is_same_v<GemmDataType, fp16_t> || std::is_same_v<GemmDataType, bf16_t>);
+
+    template <typename DQTile>
+    CK_TILE_DEVICE static auto MakeCoalescedDQTile(const DQTile& dq_out)
+    {
+        constexpr auto m_waves = BlockFmhaShape::Gemm4BlockWarps::at(number<0>{});
+        constexpr auto n_waves = BlockFmhaShape::Gemm4BlockWarps::at(number<1>{});
+        constexpr int m_repeats = kM0 / (16 * m_waves);
+        constexpr int n_repeats = kQKHeaddim / (16 * n_waves);
+        constexpr auto distribution = make_static_tile_distribution(
+            tile_distribution_encoding<
+                sequence<>,
+                tuple<sequence<m_repeats, m_waves, 4, 4>,
+                      sequence<n_repeats, n_waves, 16>>,
+                tuple<sequence<1, 2>, sequence<1, 2>>,
+                tuple<sequence<1, 1>, sequence<2, 2>>,
+                sequence<1, 2, 1>,
+                sequence<0, 0, 3>>{});
+        auto dq_coalesced = make_static_distributed_tensor<AccDataType>(distribution);
+        static_assert(DQTile::get_thread_buffer_size() == m_repeats * n_repeats * 4);
+        // The MMAC tile places 16 rows and four columns across a wave, with
+        // four strided columns per lane. Rearrange it to span 16 contiguous
+        // columns and four rows per atomic instruction.
+        const int lane = get_lane_id();
+        // Swap the row's low two lane bits with the column register bits,
+        // then rotate lane bits to group consecutive columns together.
+        const int source_lane = ((lane >> 2) & 15) | ((lane & 3) << 4);
+        static_for<0, m_repeats * n_repeats, 1>{}([&](auto i) {
+            constexpr int j = i * 4;
+            AccDataType values[4]{dq_out.get_thread_buffer()[number<j>{}],
+                                  dq_out.get_thread_buffer()[number<j + 1>{}],
+                                  dq_out.get_thread_buffer()[number<j + 2>{}],
+                                  dq_out.get_thread_buffer()[number<j + 3>{}]};
+            static_for<0, 2, 1>{}([&](auto bit) {
+                constexpr int mask = 1 << bit;
+                const bool high = (lane & mask) != 0;
+                static_for<0, 2, 1>{}([&](auto k) {
+                    constexpr int lo = k * (2 / mask);
+                    constexpr int hi = lo | mask;
+                    const auto incoming =
+                        warp_shuffle(high ? values[lo] : values[hi], lane ^ mask);
+                    values[lo] = high ? incoming : values[lo];
+                    values[hi] = high ? values[hi] : incoming;
+                });
+            });
+            static_for<0, 4, 1>{}([&](auto k) {
+                dq_coalesced.get_thread_buffer()(number<j + k>{}) =
+                    warp_shuffle(values[k], source_lane);
+            });
+        });
+        return dq_coalesced;
+    }
+
+    struct LdsLayout
+    {
+        static constexpr index_t kt = 0;
+        // G0 reads Q before dO is staged. G2 reads dO before the next Q tile.
+        static constexpr index_t q_or_do = Policy::template GetSmemSizeQT<Problem>();
+        static constexpr index_t dot = q_or_do + max(Policy::template GetSmemSizeQ<Problem>(),
+                                                     Policy::template GetSmemSizeOGrad<Problem>());
+        static constexpr index_t lse = dot + Policy::template GetSmemSizeOGradT<Problem>();
+        static constexpr index_t d = lse + Policy::template GetSmemSizeLSE<Problem>();
+        static constexpr index_t bias_or_ds = d + Policy::template GetSmemSizeD<Problem>();
+    };
+
     CK_TILE_HOST_DEVICE static constexpr ck_tile::index_t GetSmemSize()
     {
-        return Policy::template GetSmemSize<Problem>();
+        constexpr index_t kv = max(Policy::template GetSmemSizeK<Problem>(),
+                                   LdsLayout::kt + Policy::template GetSmemSizeKT<Problem>(),
+                                   Policy::template GetSmemSizeV<Problem>());
+        constexpr index_t loop = LdsLayout::bias_or_ds +
+                                 max(Policy::template GetSmemSizeBias<Problem>(),
+                                     Policy::template GetSmemSizeSGrad<Problem>());
+        return max(kv, loop);
     }
 
     template <typename QDramBlockWindowTmp,
@@ -245,8 +320,8 @@ struct BlockFmhaBwdDQDKDVPipelineKRKTRVR
         auto shuffled_k_block_tile = make_static_distributed_tensor<KDataType>(
             Policy::template MakeShuffledKRegWriteBlockDescriptor<Problem>());
 
-        KDataType* kt_lds_ptr = static_cast<KDataType*>(static_cast<void*>(
-            static_cast<char*>(smem_ptr) + Policy::template GetSmemSizeK<Problem>()));
+        auto* kt_lds_ptr = reinterpret_cast<KDataType*>(
+            static_cast<char*>(smem_ptr) + LdsLayout::kt);
 
         auto shuffled_k_lds_write = make_tensor_view<address_space_enum::lds>(
             kt_lds_ptr, Policy::template MakeShuffledKLdsWriteBlockDescriptor<Problem>());
@@ -270,13 +345,18 @@ struct BlockFmhaBwdDQDKDVPipelineKRKTRVR
 
         store_tile(k_lds_write_window, k_block_tile);
         shuffle_tile(shuffled_k_block_tile, k_block_tile);
-        store_tile(shuffled_k_lds_write_window, shuffled_k_block_tile);
 
         block_sync_lds();
         k_reg_tensor = load_tile(k_lds_read_window);
         block_sync_lds();
 
+        // K and KT share one LDS buffer: KT is written only after K is in registers,
+        // and both register tensors outlive the loop, so the LDS copy is prologue-only.
+        store_tile(shuffled_k_lds_write_window, shuffled_k_block_tile);
+        block_sync_lds();
+
         auto kt_reg_tensor = load_tile(kt_lds_read_window);
+        block_sync_lds();
 
         store_tile(v_lds_write_window, v_block_tile);
 
@@ -284,6 +364,7 @@ struct BlockFmhaBwdDQDKDVPipelineKRKTRVR
 
         auto v_reg_tensor = load_tile(v_lds_read_window);
         block_sync_lds();
+
         //---------------------------- Loop Load in ----------------------------//
         // Q: HBM ->Reg ->LDS
         auto q_dram_window =
@@ -292,10 +373,8 @@ struct BlockFmhaBwdDQDKDVPipelineKRKTRVR
                              {seqlen_q_start, 0},
                              Policy::template MakeQDramTileDistribution<Problem>());
 
-        QDataType* q_lds_ptr = static_cast<QDataType*>(static_cast<void*>(
-            static_cast<char*>(smem_ptr) + Policy::template GetSmemSizeQT<Problem>() +
-            Policy::template GetSmemSizeOGrad<Problem>() +
-            Policy::template GetSmemSizeOGradT<Problem>()));
+        auto* q_lds_ptr = reinterpret_cast<QDataType*>(
+            static_cast<char*>(smem_ptr) + LdsLayout::q_or_do);
 
         auto q_lds = make_tensor_view<address_space_enum::lds>(
             q_lds_ptr, Policy::template MakeQLdsBlockDescriptor<Problem>());
@@ -340,8 +419,8 @@ struct BlockFmhaBwdDQDKDVPipelineKRKTRVR
                              {seqlen_q_start, 0},
                              Policy::template MakeOGradDramTileDistribution<Problem>());
 
-        OGradDataType* do_lds_ptr = static_cast<OGradDataType*>(static_cast<void*>(
-            static_cast<char*>(smem_ptr) + Policy::template GetSmemSizeQT<Problem>()));
+        auto* do_lds_ptr = reinterpret_cast<OGradDataType*>(
+            static_cast<char*>(smem_ptr) + LdsLayout::q_or_do);
 
         auto do_lds = make_tensor_view<address_space_enum::lds>(
             do_lds_ptr, Policy::template MakeOGradLdsBlockDescriptor<Problem>());
@@ -358,9 +437,8 @@ struct BlockFmhaBwdDQDKDVPipelineKRKTRVR
         auto shuffled_do_block_tile = make_static_distributed_tensor<OGradDataType>(
             Policy::template MakeShuffledOGradRegWriteBlockDescriptor<Problem>());
 
-        OGradDataType* dot_lds_ptr = static_cast<OGradDataType*>(static_cast<void*>(
-            static_cast<char*>(smem_ptr) + Policy::template GetSmemSizeQT<Problem>() +
-            Policy::template GetSmemSizeOGrad<Problem>()));
+        auto* dot_lds_ptr = reinterpret_cast<OGradDataType*>(
+            static_cast<char*>(smem_ptr) + LdsLayout::dot);
 
         auto shuffled_do_lds_write = make_tensor_view<address_space_enum::lds>(
             dot_lds_ptr, Policy::template MakeShuffledOGradLdsWriteBlockDescriptor<Problem>());
@@ -378,12 +456,8 @@ struct BlockFmhaBwdDQDKDVPipelineKRKTRVR
                              Policy::template MakeOGradTRegSliceBlockDescriptor<Problem>());
 
         // dS: Reg -> Reg -> LDS
-        GemmDataType* ds_lds_ptr = static_cast<GemmDataType*>(static_cast<void*>(
-            static_cast<char*>(smem_ptr) + Policy::template GetSmemSizeQT<Problem>() +
-            Policy::template GetSmemSizeOGrad<Problem>() +
-            Policy::template GetSmemSizeOGradT<Problem>() +
-            Policy::template GetSmemSizeQ<Problem>() + Policy::template GetSmemSizeLSE<Problem>() +
-            Policy::template GetSmemSizeD<Problem>()));
+        auto* ds_lds_ptr = reinterpret_cast<GemmDataType*>(
+            static_cast<char*>(smem_ptr) + LdsLayout::bias_or_ds);
 
         auto ds_lds = make_tensor_view<address_space_enum::lds>(
             ds_lds_ptr, Policy::template MakeSGradLdsBlockDescriptor<Problem>());
@@ -434,12 +508,8 @@ struct BlockFmhaBwdDQDKDVPipelineKRKTRVR
                              {seqlen_q_start, bias_origin.at(number<1>{})},
                              Policy::template MakeBiasTileDistribution<Problem>());
 
-        BiasDataType* bias_lds_ptr = static_cast<BiasDataType*>(static_cast<void*>(
-            static_cast<char*>(smem_ptr) + Policy::template GetSmemSizeQT<Problem>() +
-            Policy::template GetSmemSizeOGrad<Problem>() +
-            Policy::template GetSmemSizeOGradT<Problem>() +
-            Policy::template GetSmemSizeQ<Problem>() + Policy::template GetSmemSizeLSE<Problem>() +
-            Policy::template GetSmemSizeD<Problem>()));
+        auto* bias_lds_ptr = reinterpret_cast<BiasDataType*>(
+            static_cast<char*>(smem_ptr) + LdsLayout::bias_or_ds);
 
         auto bias_lds = make_tensor_view<address_space_enum::lds>(
             bias_lds_ptr, Policy::template MakeBiasLdsBlockDescriptor<Problem>());
@@ -463,11 +533,8 @@ struct BlockFmhaBwdDQDKDVPipelineKRKTRVR
             {seqlen_q_start},
             Policy::template MakeLSEDDramTileDistribution<Problem, decltype(gemm_0)>());
 
-        LSEDataType* lse_lds_ptr = static_cast<LSEDataType*>(static_cast<void*>(
-            static_cast<char*>(smem_ptr) + Policy::template GetSmemSizeQT<Problem>() +
-            Policy::template GetSmemSizeOGrad<Problem>() +
-            Policy::template GetSmemSizeOGradT<Problem>() +
-            Policy::template GetSmemSizeQ<Problem>()));
+        auto* lse_lds_ptr = reinterpret_cast<LSEDataType*>(
+            static_cast<char*>(smem_ptr) + LdsLayout::lse);
 
         auto lse_lds = make_tensor_view<address_space_enum::lds>(
             lse_lds_ptr, Policy::template MakeLSEDLdsWriteBlockDescriptor<Problem>());
@@ -487,11 +554,8 @@ struct BlockFmhaBwdDQDKDVPipelineKRKTRVR
             {seqlen_q_start},
             Policy::template MakeLSEDDramTileDistribution<Problem, decltype(gemm_0)>());
 
-        DDataType* d_lds_ptr = static_cast<DDataType*>(static_cast<void*>(
-            static_cast<char*>(smem_ptr) + Policy::template GetSmemSizeQT<Problem>() +
-            Policy::template GetSmemSizeOGrad<Problem>() +
-            Policy::template GetSmemSizeOGradT<Problem>() +
-            Policy::template GetSmemSizeQ<Problem>() + Policy::template GetSmemSizeLSE<Problem>()));
+        auto* d_lds_ptr = reinterpret_cast<DDataType*>(
+            static_cast<char*>(smem_ptr) + LdsLayout::d);
 
         auto d_lds = make_tensor_view<address_space_enum::lds>(
             d_lds_ptr, Policy::template MakeLSEDLdsWriteBlockDescriptor<Problem>());
@@ -833,21 +897,26 @@ struct BlockFmhaBwdDQDKDVPipelineKRKTRVR
 
             store_tile(d_lds_write_window, d_block_tile);
 
+            // P and elementwise bias share LDS. Finish every bias read before replacing it.
+            constexpr bool kShareBiasScratch =
+                BiasEnum == BlockAttentionBiasEnum::ELEMENTWISE_BIAS || kHasBiasGrad;
+            if constexpr(!kShareBiasScratch)
+                store_tile(ds_lds_window, p_out_gemm_main);
             block_sync_lds();
 
+            // [HCU] dot/dO^T is rewritten only at the top of the next iteration,
+            // past the barrier that guards the dS store.
             auto dot_reg_tensor = load_tile(dot_lds_read_window);
-
-            block_sync_lds();
 
             // [HCU移植] G1 输入桥：P^T 通过 LDS 转置读获得。
             // 上游用 PTFromGemm0CToGemm1A 直接从 MFMA C 寄存器转置，
-            // HCU 改为 store p_out_gemm_main → ds_lds → pt_lds_read_window（转置读）。
-            // pt_lds_read_window 复用 dst_lds_read 转置视图，distribution 使用
-            // MakePTRegSliceBlockDescriptor，与 G1 的 A warp 分布一致。
-            store_tile(ds_lds_window, p_out_gemm_main);
-            block_sync_lds();
+            // HCU 改为 store p_out_gemm_main -> ds_lds -> pt_lds_read_window。
+            if constexpr(kShareBiasScratch)
+            {
+                store_tile(ds_lds_window, p_out_gemm_main);
+                block_sync_lds();
+            }
             pt_reg_tensor = load_tile(pt_lds_read_window);
-            block_sync_lds();
 
             if(debug_dump_mode == 16)
             {
@@ -880,7 +949,10 @@ struct BlockFmhaBwdDQDKDVPipelineKRKTRVR
 
             // STAGE 4, OGrad@V Gemm2
             auto do_reg_tensor = load_tile(do_lds_read_window);
-            block_sync_lds();
+            // Debug paths may continue before the barrier that orders the dO read
+            // against the next iteration's Q store.
+            if(debug_dump_mode != 0)
+                block_sync_lds();
 
             if(debug_dump_mode == 5)
             {
@@ -1069,11 +1141,20 @@ struct BlockFmhaBwdDQDKDVPipelineKRKTRVR
             });
 
             // Softmax over a single valid key is independent of Q and K.
-            set_tile_if(ds_out, 0.f, [&](auto tile_idx) {
-                const auto row = seqlen_q_step + tile_idx.at(number<0>{});
-                const auto range = mask.GetTileRangeAlongX(row, number<1>{}, number<1>{});
-                return range.at(number<1>{}) - range.at(number<0>{}) <= 1;
-            });
+            if constexpr(FmhaMask::IsMasking)
+            {
+                set_tile_if(ds_out, 0.f, [&](auto tile_idx) {
+                    const auto row = seqlen_q_step + tile_idx.at(number<0>{});
+                    const auto range = mask.GetTileRangeAlongX(row, number<1>{}, number<1>{});
+                    return range.at(number<1>{}) - range.at(number<0>{}) <= 1;
+                });
+            }
+            else if constexpr(kPadSeqLenK || kN0 == 1)
+            {
+                const auto range = mask.GetTileRangeAlongX(0, number<1>{}, number<1>{});
+                if(range.at(number<1>{}) - range.at(number<0>{}) <= 1)
+                    clear_tile(ds_out);
+            }
 
             if constexpr(kHasBiasGrad)
             {
@@ -1231,7 +1312,10 @@ struct BlockFmhaBwdDQDKDVPipelineKRKTRVR
             else
             {
                 const auto dq_out = gemm_4.MakeCOutputBlockTile(dq_acc);
-                update_tile(dq_dram_window, dq_out);
+                if constexpr(kCoalesceDQ)
+                    update_tile(dq_dram_window, MakeCoalescedDQTile(dq_out));
+                else
+                    update_tile(dq_dram_window, dq_out);
             }
             move_tile_window(dq_dram_window, {kM0, 0});
 

@@ -14,21 +14,24 @@ namespace ck_tile {
 // 布局的 block_tile_reduce_sync 不同。各 fwd 流水线里的 block_tile_reduce_sync 已替换为本函数。
 //   - gfx938/gfx946（lit_lts 布局）：在 16 lane 组内按 delta=8/4/2/1 做 __shfl_xor。
 //   - 其它 basic MMAC 架构：跨 64 lane 用 delta=16/32 做 __shfl_xor。
-template <typename Tile, typename ReduceOp>
+template <bool BasicCLayout = false, typename Tile, typename ReduceOp>
 CK_TILE_HOST_DEVICE void fmha_reduce_sync_16lane(Tile& tile, ReduceOp reduce_op)
 {
     auto& buf = tile.get_thread_buffer();
     static_for<0, Tile::get_thread_buffer_size(), 1>{}([&](auto i) {
         auto v = buf[i];
 #if defined(__gfx938__) || defined(__gfx946__)
-        for(int delta = 8; delta > 0; delta >>= 1)
+        if constexpr(!BasicCLayout)
         {
-            v = reduce_op(v, __shfl_xor(v, delta, 16));
+            for(int delta = 8; delta > 0; delta >>= 1)
+                v = reduce_op(v, __shfl_xor(v, delta, 16));
         }
-#else
-        v = reduce_op(v, __shfl_xor(v, 16, 64));
-        v = reduce_op(v, __shfl_xor(v, 32, 64));
+        else
 #endif
+        {
+            v = reduce_op(v, __shfl_xor(v, 16, 64));
+            v = reduce_op(v, __shfl_xor(v, 32, 64));
+        }
         buf(i) = v;
     });
 }

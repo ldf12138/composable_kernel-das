@@ -133,17 +133,17 @@ struct TileFmhaFwdAppendKVTraits
 // Traits consumed by the FMHA BWD dq_dk_dv codegen. The codegen passes
 // <kPadHeadDimQ, kPadHeadDimV, BiasEnum, kHasBiasGrad, kBlockPerCu> where the head-dim
 // pads arrive as the alignment ints (0 / 8 / 1) used elsewhere, so they are normalized
-// to bool here. BWD always tiles seqlen with boundary handling, so seqlen padding is
-// always enabled (correct for any seqlen; only forgoes an exact-multiple optimization).
+// to bool here. Disable sequence padding only when both lengths are whole tiles.
 template <index_t kPadHeadDimQ_,
           index_t kPadHeadDimV_,
           BlockAttentionBiasEnum BiasEnum_,
           bool kHasBiasGrad_,
-          index_t kBlockPerCu_ = -1 /* overwrite occupancy if not -1 */>
+          index_t kBlockPerCu_ = -1 /* overwrite occupancy if not -1 */,
+          bool kPadSeqLen_ = true>
 struct TileFmhaBwdTraits
 {
-    static constexpr bool kPadSeqLenQ       = true;
-    static constexpr bool kPadSeqLenK       = true;
+    static constexpr bool kPadSeqLenQ       = kPadSeqLen_;
+    static constexpr bool kPadSeqLenK       = kPadSeqLen_;
     static constexpr bool kPadHeadDimQ      = (kPadHeadDimQ_ > 0);
     static constexpr bool kPadHeadDimV      = (kPadHeadDimV_ > 0);
     static constexpr auto BiasEnum          = BiasEnum_;

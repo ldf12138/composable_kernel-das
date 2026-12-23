@@ -181,7 +181,7 @@ class HcuCodegenTest(unittest.TestCase):
         self.assertLess(api.index('t.hdim_q % 64 == 0'), api.index('t.hdim_q % 8 == 0'))
         self.assertLess(api.index('t.hdim_q % 8 == 0'), api.index('t.hdim_q % 1 == 0'))
 
-    def test_fused_bwd_unpadded_dispatch_uses_both_tile_lengths(self):
+    def test_fused_bwd_dispatch_uses_padded_kernel(self):
         for arch in ('gfx936', 'gfx938', 'gfx942'):
             _, _, kernels, _ = fmha_bwd.get_bwd_blobs(
                 [arch], '*psdv*@*psd*@*_pd1dv1*_ntrload*', 4, 'simplified', [64, 128])
@@ -189,15 +189,10 @@ class HcuCodegenTest(unittest.TestCase):
             for kernel in kernels:
                 with self.subTest(arch=arch, kernel=kernel.name):
                     code = kernel.template
-                    eligible = kernel.F_mode == 'batch' and kernel.F_mask == 's_no'
-                    self.assertEqual('return launch(fmha_bwd_dq_dk_dv_kernel_'
-                                     f'{kernel.F_idx}<false>{{}});' in code, eligible)
+                    self.assertNotIn('return launch(fmha_bwd_dq_dk_dv_kernel_'
+                                     f'{kernel.F_idx}<false>{{}});', code)
                     self.assertIn(f'fmha_bwd_dq_dk_dv_kernel_{kernel.F_idx}<true>{{}}', code)
-                    if eligible:
-                        self.assertIn('a.debug_dump_mode == 0', code)
-                        self.assertIn(f'a.seqlen_q % {kernel.F_tile.F_bm0} == 0', code)
-                        self.assertIn(f'a.seqlen_k % {kernel.F_tile.F_bn0} == 0', code)
-                        self.assertEqual(code.count(f'dispatch_fmha_bwd_kernel_{kernel.F_idx}('), 3)
+                    self.assertEqual(code.count(f'dispatch_fmha_bwd_kernel_{kernel.F_idx}('), 3)
 
     def test_bwd_tile_derivation_matches_hand_written_tables(self):
         """derive_dq_dk_dv_tile must reproduce the tables it replaced, name and all.

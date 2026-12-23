@@ -414,13 +414,6 @@ class FmhaBwdDQDKDVKernel:
     @property
     def template(self) -> str:
         unpadded_dispatch = ""
-        if self.F_mode == "batch" and self.F_mask in ("s_no", "no"):
-            unpadded_dispatch = (
-                "    if(false && a.debug_dump_mode == 0 && a.seqlen_q > 0 && a.seqlen_k > 0 && "
-                f"a.seqlen_q % {self.F_tile.F_bm0} == 0 && "
-                f"a.seqlen_k % {self.F_tile.F_bn0} == 0)\n"
-                f"        return launch(fmha_bwd_dq_dk_dv_kernel_{self.F_idx}<false>{{}});\n"
-            )
         return FMHA_BWD_KERNEL_HEADER + FMHA_BWD_DQ_DK_DV_KERNEL_BODY.format(
             F_idx=self.F_idx,
             F_arch=self.F_arch,

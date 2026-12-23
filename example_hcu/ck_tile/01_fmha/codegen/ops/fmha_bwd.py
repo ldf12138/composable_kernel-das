@@ -594,11 +594,11 @@ class KernelComponentFactoryGfx936(KernelComponentFactoryGfx9):
         if dtype in ["fp16", "bf16", "bf16_fp32kv"]:
             return [
                 #                     bm0  bn0  bk0  bk1  bk2  bk3  bk4 bhdq bhdv
-                # The LDS transpose bridge is valid for the original d64/d128
-                # distributions. Keep d128 at b16x128 because the b32x64
-                # distribution does not map P^T into the G1 A tile.
+                # Keep the D=128 block narrow on gfx936. The 16x64 distribution
+                # uses the same LDS transpose bridge as gfx938 and avoids the
+                # register pressure of the 16x128 block.
                 FmhaBwdDQDKDVTileSize(  32, 128,  64,  32,  64,  32,  32,  64,  64, 1, 4, 1, 4, 1, 1, 1, 4, 1, 16, 16, 32, 16, 16, 16, 1),
-                FmhaBwdDQDKDVTileSize(  16, 128, 128,  16, 128,  16,  32, 128, 128, 1, 4, 1, 4, 1, 1, 1, 4, 1, 16, 16, 32, 16, 16, 16, 1),
+                FmhaBwdDQDKDVTileSize(  16,  64, 128,  16, 128,  16,  64, 128, 128, 1, 4, 1, 4, 1, 1, 1, 4, 1, 16, 16, 32, 16, 16, 16, 1),
             ]  # fmt: skip
         return []
 
@@ -663,6 +663,7 @@ class KernelComponentFactoryGfx938(KernelComponentFactoryGfx936):
                     warps=(1, 4, 1), warp_tile=(16, 16),
                     warps_trans=(4, 1, 1), warp_tile_trans=(16, 16),
                     warps_dq=(1, 4, 1),
+                    bk4=64,
                     wk1=16,
                 ),
             ]

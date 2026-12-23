@@ -205,11 +205,8 @@ class HcuCodegenTest(unittest.TestCase):
             # d64
             'b32x128x64x32x64x32x32x64x64_r1x4x1_r4x1x1_r1x4x1'
             '_w16x16x32_w16x16x16_o1_maxq0',
-            # d128, 4 warps. 16-row block keeps the stage1 LDS bucket (Q, Q^T, dO,
-            # dO^T, LSE, D, dS -- all of which scale with kM0) under the 32,768 B
-            # that two CTAs/CU need. The transposed gemms must put one warp on the
-            # kM0 axis, hence (4,1,1) over a 16x16 warp tile.
-            'b16x128x128x16x128x16x32x128x128_r1x4x1_r4x1x1_r1x4x1'
+            # d128 uses the narrow 64-column block to reduce register pressure.
+            'b16x64x128x16x128x16x64x128x128_r1x4x1_r4x1x1_r1x4x1'
             '_w16x16x32_w16x16x16_o1_maxq0',
         ]
         self.assertEqual([t.name for t in tiles], expected)

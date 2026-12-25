@@ -700,10 +700,10 @@ struct BlockFmhaPipelineQRKSVSAsync
                     static_for<0, 16, 1>{}([&](auto i) {
                         values[i] = bridge_tile.get_thread_buffer()[i];
                     });
-                    if constexpr(kHasDropout)
-                        fmha_p_bridge::permute_lit_lts(values, get_lane_id());
-                    else
+                    if constexpr(Policy::template UseBasicCLayout<Problem>())
                         fmha_p_bridge::permute(values, get_lane_id());
+                    else
+                        fmha_p_bridge::permute_lit_lts(values, get_lane_id());
                     static_for<0, 16, 1>{}([&](auto i) {
                         bridge_tile.get_thread_buffer()[i] = values[i];
                     });

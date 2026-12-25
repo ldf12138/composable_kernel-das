@@ -159,6 +159,47 @@ class HcuCodegenTest(unittest.TestCase):
         _, generic_kernels = fmha_fwd.get_fwd_blobs(['gfx942'], '', 4, [64, 128], 'simplified')
         self.assertTrue(all(policy not in k.render() for k in generic_kernels))
 
+    def test_dropout_pv_tile_reuse(self):
+        for target in ("gfx936", "gfx938"):
+            _, kernels = fmha_fwd.get_fwd_blobs(
+                [target], "*_lse*ntrload*nsink*", 4, [64, 128], "simplified"
+            )
+            self.assertTrue(kernels)
+            short_count = 0
+            for idx, k in enumerate(kernels):
+                tile = k.F_tile
+                wide = k.F_pipeline.F_dropout == "t" and tile.F_rm0 > 1
+                if wide and tile.F_bn1 == 32:
+                    short_count += 1
+                    self.assertEqual(k.F_mode, "batch")
+                    check = str(k.api_trait().constraint)
+                    self.assertIn(f"a.seqlen_q <= {2 * tile.F_bm0} && a.seqlen_k <= 128", check)
+                    if target == "gfx936":
+                        self.assertEqual((k.F_dtype, k.F_hdim), ("bf16", 64))
+                        self.assertNotIn("get_num_blocks", check)
+                    else:
+                        self.assertIn(f"get_num_blocks({tile.F_bm0})", check)
+                        self.assertIn("((t.hdim_v + 63) / 64) < num_cus * min_cu_util_rate", check)
+                    fallback = kernels[idx + 1]
+                    self.assertEqual(fallback.F_pipeline, k.F_pipeline)
+                    self.assertEqual(fallback.F_tile.F_bn1, 64)
+                    self.assertNotIn("a.seqlen_q <=", str(fallback.api_trait().constraint))
+                else:
+                    self.assertEqual(tile.F_bn1, 64 if wide else 32)
+                self.assertEqual(k.api_trait().bn1, tile.F_bn1)
+                self.assertEqual(tile.F_wn1, 32)
+            self.assertEqual(short_count, 4 if target == "gfx936" else 16)
+
+    def test_bwd_sequence_tail_with_unpadded_head(self):
+        for target in ("gfx936", "gfx938"):
+            _, dot, main, convert = fmha_bwd.get_bwd_blobs(
+                [target], "*@*@*_npad*_ntrload*", 4, "simplified", [64, 128]
+            )
+            for aux in (dot, convert):
+                self.assertEqual({k.F_spad for k in aux}, {"f", "t"})
+            self.assertTrue(main)
+            self.assertTrue(all(k.F_dpad == k.F_dvpad == 0 for k in main))
+
     def test_fwd_api_dispatch_skpad_and_dropout(self):
         import tempfile
         from pathlib import Path

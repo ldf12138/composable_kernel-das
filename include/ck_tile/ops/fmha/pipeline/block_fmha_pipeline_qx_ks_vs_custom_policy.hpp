@@ -310,11 +310,15 @@ struct BlockFmhaPipelineQXKSVSCustomPolicy : BlockFmhaPipelineQXCustomPolicy<QLo
     template <typename Problem>
     CK_TILE_HOST_DEVICE static constexpr bool UseBasicCLayout()
     {
-        // Dropout replay uses the existing forward MMAC lane layout.
+        // Match GetQKBlockGemm: only LitLts targets change C layout for replay.
+#if defined(__gfx938__) || defined(__gfx946__)
         if constexpr(RegisterPBridge)
             return !Problem::kHasDropout;
         else
             return false;
+#else
+        return RegisterPBridge;
+#endif
     }
 
 
@@ -494,7 +498,7 @@ struct BlockFmhaPipelineQXKSVSCustomPolicy : BlockFmhaPipelineQXCustomPolicy<QLo
         return RegisterPBridge ? Problem::BlockFmhaShape::kK0 : Problem::BlockFmhaShape::kK1;
     }
 
-    template <typename Problem>
+    template <typename Problem, bool LastSlot = false>
     CK_TILE_HOST_DEVICE static constexpr auto GetSingleSmemElementSpaceSize()
     {
         // this function assume K/V can share smem
@@ -539,7 +543,17 @@ struct BlockFmhaPipelineQXKSVSCustomPolicy : BlockFmhaPipelineQXCustomPolicy<QLo
             return (kKPerBlock / kKPack) * (kNPerBlock / NPerRow) * (PixelsPerRow + kKPack);
         }();
 
-        return max(SingleKSize, SingleVSize);
+        // The register bridge schedules V only in slot 2. Slots 0 and 1
+        // hold K prefetches and need no space for the wider PV output tile.
+        if constexpr(RegisterPBridge && !LastSlot && Problem::BlockFmhaShape::kN1 > 32)
+        {
+            static_assert(NumPrefetchK == 3 && NumPrefetchV == 3);
+            using Shape = typename Problem::BlockFmhaShape;
+            static_assert(GetLdsBufferSequence<Problem>().at(number<Shape::kQKHeaddim / Shape::kK0>{}) == 2);
+            return SingleKSize;
+        }
+        else
+            return max(SingleKSize, SingleVSize);
     }
 
     // TODO: this is used for non async copy desc. unify in the future
@@ -782,7 +796,8 @@ struct BlockFmhaPipelineQXKSVSCustomPolicy : BlockFmhaPipelineQXCustomPolicy<QLo
             GetSingleSmemElementSpaceSize<Problem>() * sizeof(typename Problem::KDataType);
 
         return QXPolicy::template GetSmemSizeQ<Problem>() +
-               single_smem_size * max(NumPrefetchK, NumPrefetchV);
+               single_smem_size * (max(NumPrefetchK, NumPrefetchV) - 1) +
+               GetSingleSmemElementSpaceSize<Problem, true>() * sizeof(typename Problem::KDataType);
     }
 
     // [HCU移植] FMHA 移植新增：为 P-bridge（QK-C → PV-A 的 LDS 重排，见 async 流水线）

@@ -8,7 +8,7 @@ import fnmatch
 import itertools
 import os
 from collections import OrderedDict
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Callable, ClassVar, Iterable, List, Optional, Tuple
 
@@ -829,6 +829,37 @@ def is_compatible(
     rules: Iterable[CompatibilityRule],
 ) -> bool:
     return all(rule(problem_ctx, kernel_ctx) for rule in rules)
+
+
+def fwd_tile_candidates(
+    arch: ArchTrait, problem_ctx: ProblemContext, kernel_ctx: KernelContext
+) -> Iterable[FmhaFwdTileSize]:
+    tile = kernel_ctx.tile
+    if (
+        arch.name in ("gfx936", "gfx938")
+        and kernel_ctx.pipeline.tag == "qr_async"
+        and kernel_ctx.pipeline.F_dropout == "t"
+        and tile.F_rm0 > 1
+        and (tile.F_bn0, tile.F_bn1, tile.F_bk1) == (64, 32, 64)
+    ):
+        wide = replace(tile, F_bn1=64)
+        if problem_ctx.mode == "batch":
+            # The narrower PV tile exposes more parallel blocks on short sequences.
+            short = CppConstraint(
+                f"a.seqlen_q <= {2 * tile.F_bm0} && a.seqlen_k <= {2 * tile.F_bn0}"
+            )
+            if arch.name == "gfx938":
+                # get_num_blocks counts only Q tiles. Include the PV column tiles.
+                underfilled = CppConstraint(
+                    f"get_num_blocks({tile.F_bm0}) * ((t.hdim_v + {wide.F_bn1 - 1}) / "
+                    f"{wide.F_bn1}) < num_cus * min_cu_util_rate"
+                )
+                yield replace(tile, F_constraint=tile.F_constraint & short & underfilled)
+            elif problem_ctx.dtype == "bf16" and tile.F_bk0max == 64:
+                yield replace(tile, F_constraint=tile.F_constraint & short)
+        # Reuse QK, softmax and Philox across two 32-column PV fragments.
+        tile = wide
+    yield tile
 
 
 def create_kernel(
@@ -1826,13 +1857,14 @@ def get_fwd_blobs(
                 if not is_compatible(problem_ctx, kernel_ctx, [*rules, product]):
                     continue
 
-                k = create_kernel(factory.arch, problem_ctx, kernel_ctx)
-                if kernel_filter != "":
-                    if not fnmatch.fnmatch(k.name, kernel_filter):
+                for candidate in fwd_tile_candidates(factory.arch, problem_ctx, kernel_ctx):
+                    k = create_kernel(
+                        factory.arch, problem_ctx, replace(kernel_ctx, tile=candidate)
+                    )
+                    if kernel_filter and not fnmatch.fnmatch(k.name, kernel_filter):
                         continue
-
-                api_pool.register_traits(k.api_trait())
-                gen.append(k)
+                    api_pool.register_traits(k.api_trait())
+                    gen.append(k)
 
     return (api_pool, gen)
 

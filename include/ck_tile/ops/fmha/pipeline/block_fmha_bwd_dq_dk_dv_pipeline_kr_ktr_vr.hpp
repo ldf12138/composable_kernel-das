@@ -160,7 +160,6 @@ struct BlockFmhaBwdDQDKDVPipelineKRKTRVR
 
     struct LdsLayout
     {
-        static constexpr index_t kt = 0;
         // G0 reads Q before dO is staged. G2 reads dO before the next Q tile.
         static constexpr index_t q_or_do = Policy::template GetSmemSizeQT<Problem>();
         static constexpr index_t dot = q_or_do + max(Policy::template GetSmemSizeQ<Problem>(),
@@ -170,15 +169,18 @@ struct BlockFmhaBwdDQDKDVPipelineKRKTRVR
         static constexpr index_t bias_or_ds = d + Policy::template GetSmemSizeD<Problem>();
     };
 
+    static constexpr bool kStageResidual =
+        FmhaDropout::IsDropout && std::is_same_v<GemmDataType, bf16_t> &&
+        BiasEnum == BlockAttentionBiasEnum::NO_BIAS && !kHasBiasGrad &&
+        Policy::template GetSmemSizeSGrad<Problem>() <= Policy::template GetSmemSizeOGradT<Problem>();
+
     CK_TILE_HOST_DEVICE static constexpr ck_tile::index_t GetSmemSize()
     {
-        constexpr index_t kv = max(Policy::template GetSmemSizeK<Problem>(),
-                                   LdsLayout::kt + Policy::template GetSmemSizeKT<Problem>(),
-                                   Policy::template GetSmemSizeV<Problem>());
         constexpr index_t loop = LdsLayout::bias_or_ds +
                                  max(Policy::template GetSmemSizeBias<Problem>(),
                                      Policy::template GetSmemSizeSGrad<Problem>());
-        return max(kv, loop);
+        constexpr index_t extra = kStageResidual ? Policy::template GetSmemSizeSGrad<Problem>() : 0;
+        return loop + extra;
     }
 
     template <typename QDramBlockWindowTmp,
@@ -250,14 +252,7 @@ struct BlockFmhaBwdDQDKDVPipelineKRKTRVR
         auto dv_acc = decltype(gemm_1.MakeCBlockTile()){};
         auto dk_acc = decltype(gemm_3.MakeCBlockTile()){};
 
-        // K, HBM ->LDS ->Reg
-        auto k_dram_window =
-            make_tile_window(k_dram_block_window_tmp.get_bottom_tensor_view(),
-                             k_dram_block_window_tmp.get_window_lengths(),
-                             k_dram_block_window_tmp.get_window_origin(),
-                             Policy::template MakeKDramTileDistribution<Problem>());
-
-        const auto k_origin = k_dram_window.get_window_origin();
+        const auto k_origin = k_dram_block_window_tmp.get_window_origin();
         // Early termination
         const auto [seqlen_q_start, seqlen_q_end] =
             mask.GetTileRangeAlongY(k_origin.at(number<0>{}), number<kM0>{}, number<kN0>{});
@@ -270,100 +265,39 @@ struct BlockFmhaBwdDQDKDVPipelineKRKTRVR
             if(num_total_loop <= 0)
             {
                 // Note: here dk_acc&dv_acc are all cleard, return it
-                // Note: v loaded but no fence, ignore it.
                 return make_tuple(gemm_3.MakeCOutputBlockTile(dk_acc),
                                   gemm_1.MakeCOutputBlockTile(dv_acc));
             }
         }
-        KDataType* k_lds_ptr =
-            static_cast<KDataType*>(static_cast<void*>(static_cast<char*>(smem_ptr)));
-        auto k_lds = make_tensor_view<address_space_enum::lds>(
-            k_lds_ptr, Policy::template MakeKLdsWriteBlockDescriptor<Problem>());
 
-        auto k_lds_write_window =
-            make_tile_window(k_lds, make_tuple(number<kN0>{}, number<kQKHeaddim>{}), {0, 0});
-
-        auto k_lds_read_window =
-            make_tile_window(k_lds_write_window.get_bottom_tensor_view(),
-                             make_tuple(number<kN0>{}, number<kK0>{}),
-                             k_lds_write_window.get_window_origin(),
-                             Policy::template MakeKRegBlockDescriptor<Problem>());
-
-        auto k_reg_tensor = make_static_distributed_tensor<KDataType>(
-            Policy::template MakeKRegBlockDescriptor<Problem>());
-
-        //------------------------------------------------------------------
-        // V, HBM ->LDS ->Reg
+        // Load the three persistent MMAC operands in their register layouts.
+        // The loop can use LDS from its first iteration without aliasing them.
+        const auto& k_view = k_dram_block_window_tmp.get_bottom_tensor_view();
+        const auto& k_desc = k_view.get_tensor_descriptor();
+        auto k_dram_window = make_tile_window(k_view,
+                                              make_tuple(number<kN0>{}, number<kK0>{}),
+                                              k_origin,
+                                              Policy::template MakeKRegBlockDescriptor<Problem>());
+        auto kt_view = transform_tensor_view(
+            k_view,
+            make_tuple(make_pass_through_transform(k_desc.get_length(number<1>{})),
+                       make_pass_through_transform(k_desc.get_length(number<0>{}))),
+            make_tuple(sequence<1>{}, sequence<0>{}),
+            make_tuple(sequence<0>{}, sequence<1>{}));
+        auto kt_dram_window =
+            make_tile_window(kt_view,
+                             make_tuple(number<kQKHeaddim>{}, number<kN0>{}),
+                             {k_origin.at(number<1>{}), k_origin.at(number<0>{})},
+                             Policy::template MakeKTRegBlockDescriptor<Problem>());
         auto v_dram_window =
             make_tile_window(v_dram_block_window_tmp.get_bottom_tensor_view(),
-                             v_dram_block_window_tmp.get_window_lengths(),
-                             v_dram_block_window_tmp.get_window_origin(),
-                             Policy::template MakeVDramTileDistribution<Problem>());
-
-        VDataType* v_lds_ptr =
-            static_cast<VDataType*>(static_cast<void*>(static_cast<char*>(smem_ptr)));
-
-        auto v_lds = make_tensor_view<address_space_enum::lds>(
-            v_lds_ptr, Policy::template MakeVLdsWriteBlockDescriptor<Problem>());
-
-        auto v_lds_write_window =
-            make_tile_window(v_lds, make_tuple(number<kN0>{}, number<kVHeaddim>{}), {0, 0});
-
-        auto v_lds_read_window =
-            make_tile_window(v_lds_write_window.get_bottom_tensor_view(),
                              make_tuple(number<kN0>{}, number<kK2>{}),
-                             v_lds_write_window.get_window_origin(),
+                             v_dram_block_window_tmp.get_window_origin(),
                              Policy::template MakeVRegBlockDescriptor<Problem>());
 
-        //------------------------------------------------------------------
-        // KT, Reg ->LDS ->Reg
-        auto shuffled_k_block_tile = make_static_distributed_tensor<KDataType>(
-            Policy::template MakeShuffledKRegWriteBlockDescriptor<Problem>());
-
-        auto* kt_lds_ptr = reinterpret_cast<KDataType*>(
-            static_cast<char*>(smem_ptr) + LdsLayout::kt);
-
-        auto shuffled_k_lds_write = make_tensor_view<address_space_enum::lds>(
-            kt_lds_ptr, Policy::template MakeShuffledKLdsWriteBlockDescriptor<Problem>());
-
-        auto shuffled_k_lds_write_window = make_tile_window(
-            shuffled_k_lds_write, make_tuple(number<kN0>{}, number<kQKHeaddim>{}), {0, 0});
-
-        auto kt_lds_read = make_tensor_view<address_space_enum::lds>(
-            kt_lds_ptr, Policy::template MakeKTLdsReadBlockDescriptor<Problem>());
-
-        auto kt_lds_read_window =
-            make_tile_window(kt_lds_read,
-                             make_tuple(number<kQKHeaddim>{}, number<kN0>{}),
-                             {0, 0},
-                             Policy::template MakeKTRegBlockDescriptor<Problem>());
-
-        //------------------------------------------------------------------
-        // Pre-Load KV into Registers
-        auto k_block_tile = load_tile(k_dram_window);
-        auto v_block_tile = load_tile(v_dram_window);
-
-        store_tile(k_lds_write_window, k_block_tile);
-        shuffle_tile(shuffled_k_block_tile, k_block_tile);
-
-        block_sync_lds();
-        k_reg_tensor = load_tile(k_lds_read_window);
-        block_sync_lds();
-
-        // K and KT share one LDS buffer: KT is written only after K is in registers,
-        // and both register tensors outlive the loop, so the LDS copy is prologue-only.
-        store_tile(shuffled_k_lds_write_window, shuffled_k_block_tile);
-        block_sync_lds();
-
-        auto kt_reg_tensor = load_tile(kt_lds_read_window);
-        block_sync_lds();
-
-        store_tile(v_lds_write_window, v_block_tile);
-
-        block_sync_lds();
-
-        auto v_reg_tensor = load_tile(v_lds_read_window);
-        block_sync_lds();
+        auto k_reg_tensor  = load_tile(k_dram_window);
+        auto kt_reg_tensor = load_tile(kt_dram_window);
+        auto v_reg_tensor  = load_tile(v_dram_window);
 
         //---------------------------- Loop Load in ----------------------------//
         // Q: HBM ->Reg ->LDS
@@ -496,6 +430,29 @@ struct BlockFmhaBwdDQDKDVPipelineKRKTRVR
                              make_tuple(number<kN0>{}, number<kK3>{}),
                              {0, 0},
                              Policy::template MakeSGradTRegSliceBlockDescriptor<Problem>());
+
+        // P and dS have disjoint lifetimes. Stage their BF16 residuals in the
+        // same second LDS tile, alongside the primary values, before each barrier.
+        auto residual_write   = ds_lds_window;
+        auto residual_read    = ds_lds_read_window;
+        auto residual_t_read  = dst_lds_read_window;
+        auto p_residual_read  = pt_lds_read_window;
+        if constexpr(kStageResidual)
+        {
+            auto* ptr = reinterpret_cast<GemmDataType*>(
+                static_cast<char*>(smem_ptr) + LdsLayout::bias_or_ds +
+                Policy::template GetSmemSizeSGrad<Problem>());
+            residual_write.set_bottom_tensor_view_data_ptr(ptr);
+            residual_read.set_bottom_tensor_view_data_ptr(ptr);
+            residual_t_read.set_bottom_tensor_view_data_ptr(ptr);
+            p_residual_read.set_bottom_tensor_view_data_ptr(ptr);
+        }
+        const auto get_residual = [](const auto& full, const auto& rounded) {
+            return tile_elementwise_in(
+                [](const auto& x, const auto& y) {
+                    return type_convert<GemmDataType>(x - type_convert<float>(y));
+                }, full, rounded);
+        };
 
         auto dst_reg_tensor = make_static_distributed_tensor<GemmDataType>(
             Policy::template MakeSGradTRegSliceBlockDescriptor<Problem>());
@@ -900,6 +857,15 @@ struct BlockFmhaBwdDQDKDVPipelineKRKTRVR
             // P and elementwise bias share LDS. Finish every bias read before replacing it.
             constexpr bool kShareBiasScratch =
                 BiasEnum == BlockAttentionBiasEnum::ELEMENTWISE_BIAS || kHasBiasGrad;
+            const auto get_p_residual = [&]() {
+                return tile_elementwise_in(
+                    [](const auto& full, const auto& rounded) {
+                        return type_convert<GemmDataType>((full > 0.f ? full : 0.f) -
+                                                          type_convert<float>(rounded));
+                    }, p_out_main, p_out_gemm_main);
+            };
+            if constexpr(kStageResidual)
+                store_tile(residual_write, get_p_residual());
             if constexpr(!kShareBiasScratch)
                 store_tile(ds_lds_window, p_out_gemm_main);
             block_sync_lds();
@@ -934,15 +900,13 @@ struct BlockFmhaBwdDQDKDVPipelineKRKTRVR
             if constexpr(std::is_same_v<GemmDataType, bf16_t>)
             {
                 // Accumulate the residual discarded when P is rounded to BF16.
-                const auto p_residual = tile_elementwise_in(
-                    [](const auto& full, const auto& rounded) {
-                        return type_convert<GemmDataType>((full > 0.f ? full : 0.f) -
-                                                          type_convert<float>(rounded));
-                    }, p_out_main, p_out_gemm_main);
-                block_sync_lds();
-                store_tile(ds_lds_window, p_residual);
-                block_sync_lds();
-                const auto pt_residual = load_tile(pt_lds_read_window);
+                if constexpr(!kStageResidual)
+                {
+                    block_sync_lds();
+                    store_tile(residual_write, get_p_residual());
+                    block_sync_lds();
+                }
+                const auto pt_residual = load_tile(p_residual_read);
                 gemm_1(dv_acc, pt_residual, dot_reg_tensor);
             }
 
@@ -1201,6 +1165,8 @@ struct BlockFmhaBwdDQDKDVPipelineKRKTRVR
                 continue;
             }
 
+            if constexpr(kStageResidual)
+                store_tile(residual_write, get_residual(ds_out, ds_gemm));
             store_tile(ds_lds_window, ds_gemm);
             block_sync_lds();
 
@@ -1248,25 +1214,23 @@ struct BlockFmhaBwdDQDKDVPipelineKRKTRVR
             move_tile_window(ds_lds_read_window, {0, -kN0});
             if constexpr(FmhaDropout::IsDropout && std::is_same_v<GemmDataType, bf16_t>)
             {
-                // Accumulate the residual discarded when dS is rounded to BF16.
-                const auto ds_residual = tile_elementwise_in(
-                    [](const auto& full, const auto& rounded) {
-                        return type_convert<GemmDataType>(full - type_convert<float>(rounded));
-                    }, ds_out, ds_gemm);
-                block_sync_lds();
-                store_tile(ds_lds_window, ds_residual);
-                block_sync_lds();
-                const auto dst_residual = load_tile(dst_lds_read_window);
+                if constexpr(!kStageResidual)
+                {
+                    block_sync_lds();
+                    store_tile(residual_write, get_residual(ds_out, ds_gemm));
+                    block_sync_lds();
+                }
+                const auto dst_residual = load_tile(residual_t_read);
                 gemm_3(dk_acc, dst_residual, qt_reg_tensor);
                 static_for<0, k4_loops, 1>{}([&](auto i_k4) {
-                    const auto ds_residual_slice = load_tile(ds_lds_read_window);
-                    move_tile_window(ds_lds_read_window, {0, kK4});
+                    const auto ds_residual_slice = load_tile(residual_read);
+                    move_tile_window(residual_read, {0, kK4});
                     const auto kt_residual_slice = get_slice_tile(
                         kt_reg_tensor, sequence<0, i_k4 * kK4>{},
                         sequence<kQKHeaddim, (i_k4 + 1) * kK4>{});
                     gemm_4(dq_acc, ds_residual_slice, kt_residual_slice);
                 });
-                move_tile_window(ds_lds_read_window, {0, -kN0});
+                move_tile_window(residual_read, {0, -kN0});
             }
             // QGrad Scale
             if constexpr(FmhaDropout::IsDropout)
